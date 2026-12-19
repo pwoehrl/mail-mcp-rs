@@ -35,7 +35,14 @@ pub struct SearchCriteria {
 /// Short human-readable form for the monitor, e.g. `from="bob" unread`.
 pub fn describe(c: &SearchCriteria) -> String {
     let mut parts = Vec::new();
-    for (k, v) in [("from", &c.from), ("to", &c.to), ("subject", &c.subject), ("text", &c.text), ("since", &c.since), ("before", &c.before)] {
+    for (k, v) in [
+        ("from", &c.from),
+        ("to", &c.to),
+        ("subject", &c.subject),
+        ("text", &c.text),
+        ("since", &c.since),
+        ("before", &c.before),
+    ] {
         if let Some(v) = v {
             parts.push(format!("{k}={v:?}"));
         }
@@ -85,7 +92,11 @@ pub fn to_imap_search(c: &SearchCriteria) -> anyhow::Result<String> {
         return Ok("ALL".into());
     }
     let q = parts.join(" ");
-    Ok(if non_ascii { format!("CHARSET UTF-8 {q}") } else { q })
+    Ok(if non_ascii {
+        format!("CHARSET UTF-8 {q}")
+    } else {
+        q
+    })
 }
 
 /// IMAP quoted string. CR, LF and NUL cannot appear in a quoted string,
@@ -94,7 +105,10 @@ fn quote(v: &str) -> anyhow::Result<String> {
     if v.chars().any(|ch| matches!(ch, '\r' | '\n' | '\0')) {
         bail!("search text must not contain line breaks");
     }
-    Ok(format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")))
+    Ok(format!(
+        "\"{}\"",
+        v.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
 }
 
 fn imap_date(d: &str) -> anyhow::Result<String> {
@@ -135,26 +149,44 @@ mod tests {
             before: Some("2026-12-01".into()),
             ..Default::default()
         };
-        assert_eq!(to_imap_search(&c).unwrap(), "SINCE 05-Mar-2026 BEFORE 01-Dec-2026");
-        let bad = SearchCriteria { since: Some("05.03.2026".into()), ..Default::default() };
+        assert_eq!(
+            to_imap_search(&c).unwrap(),
+            "SINCE 05-Mar-2026 BEFORE 01-Dec-2026"
+        );
+        let bad = SearchCriteria {
+            since: Some("05.03.2026".into()),
+            ..Default::default()
+        };
         assert!(to_imap_search(&bad).is_err());
     }
 
     #[test]
     fn quotes_are_escaped() {
-        let c = SearchCriteria { subject: Some("a\"b\\c".into()), ..Default::default() };
+        let c = SearchCriteria {
+            subject: Some("a\"b\\c".into()),
+            ..Default::default()
+        };
         assert_eq!(to_imap_search(&c).unwrap(), r#"SUBJECT "a\"b\\c""#);
     }
 
     #[test]
     fn line_breaks_rejected() {
-        let c = SearchCriteria { text: Some("x\r\nA1 DELETE INBOX".into()), ..Default::default() };
+        let c = SearchCriteria {
+            text: Some("x\r\nA1 DELETE INBOX".into()),
+            ..Default::default()
+        };
         assert!(to_imap_search(&c).is_err());
     }
 
     #[test]
     fn non_ascii_declares_utf8_charset() {
-        let c = SearchCriteria { subject: Some("Grüße".into()), ..Default::default() };
-        assert_eq!(to_imap_search(&c).unwrap(), "CHARSET UTF-8 SUBJECT \"Grüße\"");
+        let c = SearchCriteria {
+            subject: Some("Grüße".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            to_imap_search(&c).unwrap(),
+            "CHARSET UTF-8 SUBJECT \"Grüße\""
+        );
     }
 }

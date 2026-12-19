@@ -180,7 +180,11 @@ fn new_message_id(from: &str) -> String {
 }
 
 /// RFC 5322 bytes for a draft. With `reply_to`, threads it as a reply.
-pub fn build_draft(from: &str, req: &DraftRequest, reply_to: Option<&[u8]>) -> anyhow::Result<Vec<u8>> {
+pub fn build_draft(
+    from: &str,
+    req: &DraftRequest,
+    reply_to: Option<&[u8]>,
+) -> anyhow::Result<Vec<u8>> {
     let mut to: Vec<String> = req.to.clone();
     let mut subject = req.subject.trim().to_string();
     let mut in_reply_to: Option<String> = None;
@@ -288,35 +292,58 @@ JVBERi0xLjQK\r\n\
 
     #[test]
     fn reply_draft_threads_and_prefixes_subject() {
-        let req = DraftRequest { body: "Danke!".into(), ..Default::default() };
+        let req = DraftRequest {
+            body: "Danke!".into(),
+            ..Default::default()
+        };
         let raw = build_draft("me@proton.me", &req, Some(PLAIN)).unwrap();
         let text = String::from_utf8(raw).unwrap();
         assert!(text.contains("In-Reply-To: <id@x>"), "{text}");
         assert!(text.contains("References: <id@x>"), "{text}");
         assert!(text.contains("Subject: Re: Hallo"), "{text}");
-        assert!(text.contains("To: <alice@example.com>") || text.contains("alice@example.com"), "{text}");
+        assert!(
+            text.contains("To: <alice@example.com>") || text.contains("alice@example.com"),
+            "{text}"
+        );
         assert!(text.contains("Danke!"));
     }
 
     #[test]
     fn reply_does_not_double_prefix() {
-        let req = DraftRequest { subject: "Re: Hallo".into(), body: "x".into(), to: vec!["a@b.c".into()], ..Default::default() };
-        let text = String::from_utf8(build_draft("me@proton.me", &req, Some(PLAIN)).unwrap()).unwrap();
+        let req = DraftRequest {
+            subject: "Re: Hallo".into(),
+            body: "x".into(),
+            to: vec!["a@b.c".into()],
+            ..Default::default()
+        };
+        let text =
+            String::from_utf8(build_draft("me@proton.me", &req, Some(PLAIN)).unwrap()).unwrap();
         assert!(text.contains("Subject: Re: Hallo\r\n"), "{text}");
         assert!(!text.contains("Re: Re:"));
     }
 
     #[test]
     fn draft_message_id_uses_sender_domain_not_hostname() {
-        let req = DraftRequest { to: vec!["a@b.c".into()], body: "x".into(), ..Default::default() };
+        let req = DraftRequest {
+            to: vec!["a@b.c".into()],
+            body: "x".into(),
+            ..Default::default()
+        };
         let text = String::from_utf8(build_draft("me@proton.me", &req, None).unwrap()).unwrap();
-        let line = text.lines().find(|l| l.to_ascii_lowercase().starts_with("message-id:")).expect("Message-ID");
+        let line = text
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("message-id:"))
+            .expect("Message-ID");
         assert!(line.ends_with("@proton.me>"), "{line}");
     }
 
     #[test]
     fn new_draft_requires_recipient() {
-        let req = DraftRequest { subject: "Hi".into(), body: "x".into(), ..Default::default() };
+        let req = DraftRequest {
+            subject: "Hi".into(),
+            body: "x".into(),
+            ..Default::default()
+        };
         assert!(build_draft("me@proton.me", &req, None).is_err());
     }
 }

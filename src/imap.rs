@@ -90,7 +90,12 @@ impl Mail {
             s.pinned = cfg.cert_path.is_some();
             s.account = cfg.username.clone();
         });
-        Self { cfg, password, conn: Mutex::new(None), hub }
+        Self {
+            cfg,
+            password,
+            conn: Mutex::new(None),
+            hub,
+        }
     }
 
     pub fn hub(&self) -> &Arc<Hub> {
@@ -131,19 +136,30 @@ impl Mail {
         let client = match cfg.tls {
             TlsMode::Starttls => {
                 let mut plain = async_imap::Client::new(tcp);
-                plain.read_response().await?.context("server sent no greeting")?;
+                plain
+                    .read_response()
+                    .await?
+                    .context("server sent no greeting")?;
                 plain
                     .run_command_and_check_ok("STARTTLS", None)
                     .await
                     .context("STARTTLS failed")?;
                 let tcp = plain.into_inner();
-                let tls = connector.connect(server_name, tcp).await.context("TLS handshake failed")?;
+                let tls = connector
+                    .connect(server_name, tcp)
+                    .await
+                    .context("TLS handshake failed")?;
                 async_imap::Client::new(Tap::new(tls, self.hub.clone()))
             }
             TlsMode::Tls => {
-                let tls = connector.connect(server_name, tcp).await.context("TLS handshake failed")?;
+                let tls = connector
+                    .connect(server_name, tcp)
+                    .await
+                    .context("TLS handshake failed")?;
                 let mut c = async_imap::Client::new(Tap::new(tls, self.hub.clone()));
-                c.read_response().await?.context("server sent no greeting")?;
+                c.read_response()
+                    .await?
+                    .context("server sent no greeting")?;
                 c
             }
         };
@@ -156,8 +172,18 @@ impl Mail {
         let caps = session.capabilities().await?;
         let has_move = caps.has_str("MOVE");
         let has_uidplus = caps.has_str("UIDPLUS");
-        tracing::info!(has_move, has_uidplus, "connected to {}:{}", cfg.host, cfg.port);
-        Ok(Conn { session, has_move, has_uidplus })
+        tracing::info!(
+            has_move,
+            has_uidplus,
+            "connected to {}:{}",
+            cfg.host,
+            cfg.port
+        );
+        Ok(Conn {
+            session,
+            has_move,
+            has_uidplus,
+        })
     }
 
     /// Runs `f` on a live connection. An existing connection is checked with
@@ -193,7 +219,10 @@ impl Mail {
                     return Err(e);
                 }
                 Err(_) => {
-                    let msg = format!("connecting to the Bridge timed out after {}s", short.as_secs());
+                    let msg = format!(
+                        "connecting to the Bridge timed out after {}s",
+                        short.as_secs()
+                    );
                     self.hub.update_status(|s| {
                         s.state = ConnState::Error;
                         s.last_error = Some(msg.clone());
@@ -243,7 +272,10 @@ impl Mail {
                 .list(Some(""), Some("*"))
                 .await?
                 .map_ok(|n| {
-                    let noselect = n.attributes().iter().any(|a| matches!(a, NameAttribute::NoSelect));
+                    let noselect = n
+                        .attributes()
+                        .iter()
+                        .any(|a| matches!(a, NameAttribute::NoSelect));
                     (n.name().to_string(), noselect)
                 })
                 .try_collect()
@@ -274,7 +306,11 @@ impl Mail {
         query: &str,
         snippet_chars: usize,
     ) -> anyhow::Result<Vec<MessageSummary>> {
-        let fetches: Vec<Fetch> = session.uid_fetch(uid_set, query).await?.try_collect().await?;
+        let fetches: Vec<Fetch> = session
+            .uid_fetch(uid_set, query)
+            .await?
+            .try_collect()
+            .await?;
         Ok(fetches
             .iter()
             .filter_map(|f| {
@@ -283,7 +319,13 @@ impl Mail {
                 if let Some(t) = f.text() {
                     raw.extend_from_slice(t);
                 }
-                Some(message::summarize(uid, mailbox, &raw, f.flags().map(|x| flag_str(&x)).collect(), snippet_chars))
+                Some(message::summarize(
+                    uid,
+                    mailbox,
+                    &raw,
+                    f.flags().map(|x| flag_str(&x)).collect(),
+                    snippet_chars,
+                ))
             })
             .collect())
     }
@@ -299,7 +341,11 @@ impl Mail {
         let snippet_chars = self.cfg.snippet_chars;
         let enc = bridge::encode_mailbox(mailbox);
         self.with_conn(async |c| {
-            let mb = c.session.examine(&enc).await.with_context(|| format!("cannot open mailbox {mailbox:?}"))?;
+            let mb = c
+                .session
+                .examine(&enc)
+                .await
+                .with_context(|| format!("cannot open mailbox {mailbox:?}"))?;
             let mut uids: Vec<u32> = c.session.uid_search(&q).await?.into_iter().collect();
             uids.sort_unstable_by_key(|u| std::cmp::Reverse(*u));
             let total_matches = uids.len();
@@ -308,29 +354,46 @@ impl Mail {
                 Vec::new()
             } else {
                 let set = bridge::uid_set(&uids)?;
-                Self::fetch_summaries(&mut c.session, mailbox, &set, SUMMARY_FETCH, snippet_chars).await?
+                Self::fetch_summaries(&mut c.session, mailbox, &set, SUMMARY_FETCH, snippet_chars)
+                    .await?
             };
             messages.sort_by_key(|m| std::cmp::Reverse(m.uid));
-            Ok(SearchResult { mailbox: mailbox.to_string(), uidvalidity: mb.uid_validity, total_matches, messages })
+            Ok(SearchResult {
+                mailbox: mailbox.to_string(),
+                uidvalidity: mb.uid_validity,
+                total_matches,
+                messages,
+            })
         })
         .await
     }
 
-    async fn raw_message(session: &mut Session, uid: u32) -> anyhow::Result<(Vec<u8>, Vec<String>)> {
-        let fetches: Vec<Fetch> =
-            session.uid_fetch(uid.to_string(), "(UID FLAGS BODY.PEEK[])").await?.try_collect().await?;
+    async fn raw_message(
+        session: &mut Session,
+        uid: u32,
+    ) -> anyhow::Result<(Vec<u8>, Vec<String>)> {
+        let fetches: Vec<Fetch> = session
+            .uid_fetch(uid.to_string(), "(UID FLAGS BODY.PEEK[])")
+            .await?
+            .try_collect()
+            .await?;
         let f = fetches
             .iter()
             .find(|f| f.uid == Some(uid))
             .ok_or_else(|| anyhow!("message UID {uid} not found"))?;
-        let body = f.body().ok_or_else(|| anyhow!("server returned no body for UID {uid}"))?;
+        let body = f
+            .body()
+            .ok_or_else(|| anyhow!("server returned no body for UID {uid}"))?;
         Ok((body.to_vec(), f.flags().map(|x| flag_str(&x)).collect()))
     }
 
     pub async fn get_message(&self, mailbox: &str, uid: u32) -> anyhow::Result<FullMessage> {
         let enc = bridge::encode_mailbox(mailbox);
         self.with_conn(async |c| {
-            c.session.examine(&enc).await.with_context(|| format!("cannot open mailbox {mailbox:?}"))?;
+            c.session
+                .examine(&enc)
+                .await
+                .with_context(|| format!("cannot open mailbox {mailbox:?}"))?;
             let (raw, flags) = Self::raw_message(&mut c.session, uid).await?;
             Ok(message::parse_full(uid, mailbox, &raw, flags))
         })
@@ -339,10 +402,18 @@ impl Mail {
 
     /// Summaries (no snippet) of the given UIDs, used to report what a
     /// mutation touches. Errors if any UID does not exist in `mailbox`.
-    async fn affected(session: &mut Session, mailbox: &str, uids: &[u32]) -> anyhow::Result<Vec<MessageSummary>> {
+    async fn affected(
+        session: &mut Session,
+        mailbox: &str,
+        uids: &[u32],
+    ) -> anyhow::Result<Vec<MessageSummary>> {
         let set = bridge::uid_set(uids)?;
         let found = Self::fetch_summaries(session, mailbox, &set, HEADER_FETCH, 0).await?;
-        let missing: Vec<u32> = uids.iter().copied().filter(|u| !found.iter().any(|m| m.uid == *u)).collect();
+        let missing: Vec<u32> = uids
+            .iter()
+            .copied()
+            .filter(|u| !found.iter().any(|m| m.uid == *u))
+            .collect();
         if !missing.is_empty() {
             bail!("UIDs not found in {mailbox:?}: {missing:?}");
         }
@@ -381,7 +452,14 @@ impl Mail {
         .await
     }
 
-    pub async fn copy(&self, mailbox: &str, uids: &[u32], target: &str, uidvalidity: Option<u32>, dry_run: bool) -> anyhow::Result<Vec<MessageSummary>> {
+    pub async fn copy(
+        &self,
+        mailbox: &str,
+        uids: &[u32],
+        target: &str,
+        uidvalidity: Option<u32>,
+        dry_run: bool,
+    ) -> anyhow::Result<Vec<MessageSummary>> {
         let target = bridge::encode_mailbox(target);
         self.mutate(mailbox, uids, uidvalidity, dry_run, async |c, set| {
             c.session.uid_copy(&set, &target).await?;
@@ -390,7 +468,14 @@ impl Mail {
         .await
     }
 
-    pub async fn move_to(&self, mailbox: &str, uids: &[u32], target: &str, uidvalidity: Option<u32>, dry_run: bool) -> anyhow::Result<Vec<MessageSummary>> {
+    pub async fn move_to(
+        &self,
+        mailbox: &str,
+        uids: &[u32],
+        target: &str,
+        uidvalidity: Option<u32>,
+        dry_run: bool,
+    ) -> anyhow::Result<Vec<MessageSummary>> {
         if mailbox == target {
             bail!("source and target mailbox are both {mailbox:?}");
         }
@@ -408,7 +493,13 @@ impl Mail {
 
     /// Removes a Proton label: in a `Labels/…` mailbox, deleting a message
     /// only removes that label (the message itself stays).
-    pub async fn remove_from_label(&self, label_mailbox: &str, uids: &[u32], uidvalidity: Option<u32>, dry_run: bool) -> anyhow::Result<Vec<MessageSummary>> {
+    pub async fn remove_from_label(
+        &self,
+        label_mailbox: &str,
+        uids: &[u32],
+        uidvalidity: Option<u32>,
+        dry_run: bool,
+    ) -> anyhow::Result<Vec<MessageSummary>> {
         if bridge::classify(label_mailbox) != MailboxKind::Label {
             bail!("{label_mailbox:?} is not a label mailbox");
         }
@@ -416,8 +507,16 @@ impl Mail {
             if !c.has_uidplus {
                 bail!("the server does not support UIDPLUS; refusing a plain EXPUNGE");
             }
-            c.session.uid_store(&set, "+FLAGS.SILENT (\\Deleted)").await?.try_collect::<Vec<_>>().await?;
-            c.session.uid_expunge(&set).await?.try_collect::<Vec<_>>().await?;
+            c.session
+                .uid_store(&set, "+FLAGS.SILENT (\\Deleted)")
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+            c.session
+                .uid_expunge(&set)
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
             Ok(())
         })
         .await
@@ -434,10 +533,18 @@ impl Mail {
     ) -> anyhow::Result<Vec<MessageSummary>> {
         self.mutate(mailbox, uids, uidvalidity, dry_run, async |c, set| {
             if !add.is_empty() {
-                c.session.uid_store(&set, format!("+FLAGS.SILENT ({})", add.join(" "))).await?.try_collect::<Vec<_>>().await?;
+                c.session
+                    .uid_store(&set, format!("+FLAGS.SILENT ({})", add.join(" ")))
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await?;
             }
             if !remove.is_empty() {
-                c.session.uid_store(&set, format!("-FLAGS.SILENT ({})", remove.join(" "))).await?.try_collect::<Vec<_>>().await?;
+                c.session
+                    .uid_store(&set, format!("-FLAGS.SILENT ({})", remove.join(" ")))
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await?;
             }
             Ok(())
         })
@@ -447,7 +554,10 @@ impl Mail {
     pub async fn create_mailbox(&self, name: &str) -> anyhow::Result<()> {
         let enc = bridge::encode_mailbox(name);
         self.with_conn(async |c| {
-            c.session.create(&enc).await.with_context(|| format!("cannot create {name:?}"))?;
+            c.session
+                .create(&enc)
+                .await
+                .with_context(|| format!("cannot create {name:?}"))?;
             Ok(())
         })
         .await
@@ -457,7 +567,10 @@ impl Mail {
     pub async fn raw(&self, mailbox: &str, uid: u32) -> anyhow::Result<Vec<u8>> {
         let enc = bridge::encode_mailbox(mailbox);
         self.with_conn(async |c| {
-            c.session.examine(&enc).await.with_context(|| format!("cannot open mailbox {mailbox:?}"))?;
+            c.session
+                .examine(&enc)
+                .await
+                .with_context(|| format!("cannot open mailbox {mailbox:?}"))?;
             Ok(Self::raw_message(&mut c.session, uid).await?.0)
         })
         .await
@@ -508,12 +621,19 @@ mod tests {
     }
 
     async fn fake_server(drop_first_after: Option<usize>) -> Fake {
-        fake_server_with(Opts { drop_first_after, ..Default::default() }).await
+        fake_server_with(Opts {
+            drop_first_after,
+            ..Default::default()
+        })
+        .await
     }
 
     async fn fake_server_with(opts: Opts) -> Fake {
         let key = rcgen::KeyPair::generate().unwrap();
-        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap().self_signed(&key).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
         let cert_pem = cert.pem();
         #[allow(deprecated)]
         let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
@@ -534,7 +654,9 @@ mod tests {
         tokio::spawn(async move {
             let mut conn_no = 0;
             loop {
-                let Ok((tcp, _)) = listener.accept().await else { return };
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
                 conn_no += 1;
                 let first = if conn_no == 1 { opts } else { Opts::default() };
                 let acceptor = acceptor.clone();
@@ -544,7 +666,11 @@ mod tests {
                 });
             }
         });
-        Fake { port, cert_pem, log }
+        Fake {
+            port,
+            cert_pem,
+            log,
+        }
     }
 
     async fn serve(
@@ -555,12 +681,18 @@ mod tests {
     ) -> std::io::Result<()> {
         let limit = opts.drop_first_after;
         let mut plain = BufReader::new(tcp);
-        plain.get_mut().write_all(b"* OK fake bridge ready\r\n").await?;
+        plain
+            .get_mut()
+            .write_all(b"* OK fake bridge ready\r\n")
+            .await?;
         let mut line = String::new();
         plain.read_line(&mut line).await?;
         let tag = line.split_whitespace().next().unwrap_or("*").to_string();
         assert!(line.to_ascii_uppercase().contains("STARTTLS"), "{line}");
-        plain.get_mut().write_all(format!("{tag} OK begin TLS\r\n").as_bytes()).await?;
+        plain
+            .get_mut()
+            .write_all(format!("{tag} OK begin TLS\r\n").as_bytes())
+            .await?;
         let tls = acceptor.accept(plain.into_inner()).await?;
         let mut s = BufReader::new(tls);
         let mut after_login = 0usize;
@@ -604,13 +736,21 @@ mod tests {
                     HEADER.len()
                 )
             } else if upper.starts_with("APPEND") {
-                let n: usize = cmd.rsplit('{').next().unwrap().trim_end_matches('}').parse().unwrap();
+                let n: usize = cmd
+                    .rsplit('{')
+                    .next()
+                    .unwrap()
+                    .trim_end_matches('}')
+                    .parse()
+                    .unwrap();
                 s.get_mut().write_all(b"+ go ahead\r\n").await?;
                 let mut buf = vec![0; n];
                 s.read_exact(&mut buf).await?;
                 let mut rest = String::new();
                 s.read_line(&mut rest).await?;
-                log.lock().unwrap().push(String::from_utf8_lossy(&buf).into_owned());
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).into_owned());
                 format!("{tag} OK appended\r\n")
             } else {
                 format!("{tag} OK done\r\n")
@@ -629,7 +769,10 @@ mod tests {
             path.to_str().unwrap()
         ))
         .unwrap();
-        (Mail::new(cfg, "bridge-pw".into(), crate::monitor::Hub::new()), dir)
+        (
+            Mail::new(cfg, "bridge-pw".into(), crate::monitor::Hub::new()),
+            dir,
+        )
     }
 
     mod tempdir {
@@ -639,7 +782,10 @@ mod tests {
                 let p = std::env::temp_dir().join(format!(
                     "mail-mcp-test-{}-{}",
                     std::process::id(),
-                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
                 ));
                 std::fs::create_dir_all(&p).unwrap();
                 Dir(p)
@@ -663,7 +809,10 @@ mod tests {
         assert_eq!(boxes[1].total, Some(3));
         assert_eq!(boxes[1].unread, Some(1));
         let log = fake.log.lock().unwrap().clone();
-        assert!(log.iter().any(|c| c.contains("\"Labels/B&APw-cher\"")), "{log:?}");
+        assert!(
+            log.iter().any(|c| c.contains("\"Labels/B&APw-cher\"")),
+            "{log:?}"
+        );
     }
 
     #[tokio::test]
@@ -679,10 +828,17 @@ mod tests {
     async fn remove_label_uses_uid_expunge_only() {
         let fake = fake_server(None).await;
         let (mail, _d) = mail_for(&fake, &fake.cert_pem);
-        let affected = mail.remove_from_label("Labels/Bücher", &[5], None, false).await.unwrap();
+        let affected = mail
+            .remove_from_label("Labels/Bücher", &[5], None, false)
+            .await
+            .unwrap();
         assert_eq!(affected[0].subject, "Hi");
         let log = fake.log.lock().unwrap().clone();
-        assert!(log.iter().any(|c| c.starts_with("SELECT \"Labels/B&APw-cher\"")), "{log:?}");
+        assert!(
+            log.iter()
+                .any(|c| c.starts_with("SELECT \"Labels/B&APw-cher\"")),
+            "{log:?}"
+        );
         assert!(log.iter().any(|c| c == "UID EXPUNGE 5"), "{log:?}");
         assert!(!log.iter().any(|c| c == "EXPUNGE"), "{log:?}");
     }
@@ -691,7 +847,9 @@ mod tests {
     async fn dry_run_does_not_mutate() {
         let fake = fake_server(None).await;
         let (mail, _d) = mail_for(&fake, &fake.cert_pem);
-        mail.move_to("INBOX", &[5], "Archive", None, true).await.unwrap();
+        mail.move_to("INBOX", &[5], "Archive", None, true)
+            .await
+            .unwrap();
         let log = fake.log.lock().unwrap().clone();
         assert!(!log.iter().any(|c| c.starts_with("UID MOVE")), "{log:?}");
     }
@@ -700,7 +858,11 @@ mod tests {
     async fn missing_uid_is_reported() {
         let fake = fake_server(None).await;
         let (mail, _d) = mail_for(&fake, &fake.cert_pem);
-        let err = mail.move_to("INBOX", &[5, 6], "Archive", None, false).await.unwrap_err().to_string();
+        let err = mail
+            .move_to("INBOX", &[5, 6], "Archive", None, false)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("[6]"), "{err}");
         let log = fake.log.lock().unwrap().clone();
         assert!(!log.iter().any(|c| c.starts_with("UID MOVE")), "{log:?}");
@@ -710,9 +872,15 @@ mod tests {
     async fn draft_is_appended_with_draft_flag() {
         let fake = fake_server(None).await;
         let (mail, _d) = mail_for(&fake, &fake.cert_pem);
-        mail.append_draft(b"Subject: x\r\n\r\nbody\r\n").await.unwrap();
+        mail.append_draft(b"Subject: x\r\n\r\nbody\r\n")
+            .await
+            .unwrap();
         let log = fake.log.lock().unwrap().clone();
-        assert!(log.iter().any(|c| c.starts_with("APPEND \"Drafts\" (\\Draft \\Seen)")), "{log:?}");
+        assert!(
+            log.iter()
+                .any(|c| c.starts_with("APPEND \"Drafts\" (\\Draft \\Seen)")),
+            "{log:?}"
+        );
     }
 
     #[tokio::test]
@@ -722,7 +890,13 @@ mod tests {
         mail.list_mailboxes().await.unwrap();
         let again = mail.list_mailboxes().await.unwrap();
         assert_eq!(again.len(), 2);
-        let logins = fake.log.lock().unwrap().iter().filter(|c| c.starts_with("LOGIN")).count();
+        let logins = fake
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("LOGIN"))
+            .count();
         assert_eq!(logins, 2);
     }
 
@@ -730,7 +904,10 @@ mod tests {
     async fn search_reports_uidvalidity() {
         let fake = fake_server(None).await;
         let (mail, _d) = mail_for(&fake, &fake.cert_pem);
-        let r = mail.search("INBOX", &SearchCriteria::default(), 10).await.unwrap();
+        let r = mail
+            .search("INBOX", &SearchCriteria::default(), 10)
+            .await
+            .unwrap();
         assert_eq!(r.uidvalidity, Some(1));
     }
 
@@ -738,17 +915,27 @@ mod tests {
     async fn stale_uidvalidity_refuses_mutation() {
         let fake = fake_server(None).await;
         let (mail, _d) = mail_for(&fake, &fake.cert_pem);
-        let err = mail.move_to("INBOX", &[5], "Archive", Some(2), false).await.unwrap_err().to_string();
+        let err = mail
+            .move_to("INBOX", &[5], "Archive", Some(2), false)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("search again"), "{err}");
         let log = fake.log.lock().unwrap().clone();
         assert!(!log.iter().any(|c| c.starts_with("UID MOVE")), "{log:?}");
         // matching value goes through
-        mail.move_to("INBOX", &[5], "Archive", Some(1), false).await.unwrap();
+        mail.move_to("INBOX", &[5], "Archive", Some(1), false)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
     async fn hung_bridge_times_out_and_next_call_reconnects() {
-        let fake = fake_server_with(Opts { hang_first_on: Some("LIST"), ..Default::default() }).await;
+        let fake = fake_server_with(Opts {
+            hang_first_on: Some("LIST"),
+            ..Default::default()
+        })
+        .await;
         let (mail, _d) = mail_for(&fake, &fake.cert_pem);
         let started = std::time::Instant::now();
         let err = format!("{:#}", mail.list_mailboxes().await.unwrap_err());
@@ -781,7 +968,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(lines.iter().any(|l| l.ends_with("LOGIN <redacted>")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.ends_with("LOGIN <redacted>")),
+            "{lines:?}"
+        );
         assert!(lines.iter().any(|l| l.contains("LIST")), "{lines:?}");
         let all = serde_json::to_string(&snap).unwrap();
         assert!(!all.contains("bridge-pw"));

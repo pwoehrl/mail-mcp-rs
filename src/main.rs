@@ -38,7 +38,9 @@ fn parse_args() -> anyhow::Result<Command> {
     let mut config = None;
     while let Some(a) = args.next() {
         match a.as_str() {
-            "-c" | "--config" => config = Some(PathBuf::from(args.next().context("--config needs a path")?)),
+            "-c" | "--config" => {
+                config = Some(PathBuf::from(args.next().context("--config needs a path")?))
+            }
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
                 std::process::exit(0);
@@ -65,7 +67,9 @@ async fn main() -> anyhow::Result<()> {
 
     // stdout carries the MCP protocol; logs go to stderr.
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
         .with_writer(std::io::stderr)
         .with_ansi(false)
         .init();
@@ -85,7 +89,10 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     let server = server::MailServer::new(imap::Mail::new(cfg, password, hub.clone()));
-    let running = server.serve(stdio()).await.context("MCP server failed to start")?;
+    let running = server
+        .serve(stdio())
+        .await
+        .context("MCP server failed to start")?;
     running.waiting().await?;
     Ok(())
 }

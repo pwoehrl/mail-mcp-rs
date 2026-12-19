@@ -39,7 +39,8 @@ impl ServerCertVerifier for PinnedVerifier {
                 Ok(ServerCertVerified::assertion())
             }
             Some(_) => Err(rustls::Error::General(
-                "server certificate does not match the pinned Bridge certificate (cert_path)".into(),
+                "server certificate does not match the pinned Bridge certificate (cert_path)"
+                    .into(),
             )),
         }
     }
@@ -50,7 +51,12 @@ impl ServerCertVerifier for PinnedVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
@@ -59,11 +65,18 @@ impl ServerCertVerifier for PinnedVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider.signature_verification_algorithms.supported_schemes()
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -96,7 +109,10 @@ pub fn client_config(cfg: &Config) -> anyhow::Result<ClientConfig> {
     // avoid the aws-lc C toolchain dependency.
     #[allow(deprecated)]
     let provider = Arc::new(ring::default_provider());
-    let verifier = Arc::new(PinnedVerifier { pinned, provider: provider.clone() });
+    let verifier = Arc::new(PinnedVerifier {
+        pinned,
+        provider: provider.clone(),
+    });
     Ok(ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .context("TLS setup failed")?

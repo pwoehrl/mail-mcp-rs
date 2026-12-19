@@ -165,7 +165,11 @@ struct Outcome {
 
 impl Outcome {
     fn text(json: String) -> Self {
-        Self { json, note: None, affected: Vec::new() }
+        Self {
+            json,
+            note: None,
+            affected: Vec::new(),
+        }
     }
     fn note(mut self, note: impl Into<String>) -> Self {
         self.note = Some(note.into());
@@ -176,15 +180,32 @@ impl Outcome {
 fn report(action: String, dry_run: bool, msgs: Vec<MessageSummary>) -> Result<Outcome, String> {
     let messages: Vec<Affected> = msgs
         .into_iter()
-        .map(|m| Affected { uid: m.uid, from: m.from, subject: m.subject })
+        .map(|m| Affected {
+            uid: m.uid,
+            from: m.from,
+            subject: m.subject,
+        })
         .collect();
     let affected = messages
         .iter()
-        .map(|m| AffectedMsg { uid: m.uid, from: m.from.clone(), subject: m.subject.clone() })
+        .map(|m| AffectedMsg {
+            uid: m.uid,
+            from: m.from.clone(),
+            subject: m.subject.clone(),
+        })
         .collect();
     let count = messages.len();
-    let json = json(&MutationReport { action, dry_run, count, messages })?;
-    Ok(Outcome { json, note: Some(format!("{count} Mail(s)")), affected })
+    let json = json(&MutationReport {
+        action,
+        dry_run,
+        count,
+        messages,
+    })?;
+    Ok(Outcome {
+        json,
+        note: Some(format!("{count} Mail(s)")),
+        affected,
+    })
 }
 
 fn json<T: Serialize>(v: &T) -> Result<String, String> {
@@ -248,7 +269,10 @@ fn uids_desc(mailbox: &str, uids: &[u32]) -> String {
 #[tool_router]
 impl MailServer {
     pub fn new(mail: Mail) -> Self {
-        Self { mail: Arc::new(mail), tool_router: Self::tool_router() }
+        Self {
+            mail: Arc::new(mail),
+            tool_router: Self::tool_router(),
+        }
     }
 
     #[tool(
@@ -267,11 +291,18 @@ impl MailServer {
         description = "Search a mailbox. Returns newest messages first with UID, sender, subject, flags and a short snippet. Does not mark messages as read.",
         annotations(read_only_hint = true)
     )]
-    async fn search_messages(&self, Parameters(p): Parameters<SearchParams>) -> Result<String, String> {
+    async fn search_messages(
+        &self,
+        Parameters(p): Parameters<SearchParams>,
+    ) -> Result<String, String> {
         let limit = p.limit.unwrap_or(self.mail.max_results());
         let summary = format!("{} {}", p.mailbox, crate::query::describe(&p.criteria));
         self.track("search_messages", summary, false, async {
-            let r = self.mail.search(&p.mailbox, &p.criteria, limit).await.map_err(err)?;
+            let r = self
+                .mail
+                .search(&p.mailbox, &p.criteria, limit)
+                .await
+                .map_err(err)?;
             Ok(Outcome::text(json(&r)?).note(format!("{} Treffer", r.total_matches)))
         })
         .await
@@ -282,23 +313,52 @@ impl MailServer {
         annotations(read_only_hint = true)
     )]
     async fn get_message(&self, Parameters(p): Parameters<MessageRef>) -> Result<String, String> {
-        self.track("get_message", uids_desc(&p.mailbox, &[p.uid]), false, async {
-            let m = self.mail.get_message(&p.mailbox, p.uid).await.map_err(err)?;
-            let affected = vec![AffectedMsg { uid: m.uid, from: m.from.clone(), subject: m.subject.clone() }];
-            Ok(Outcome { json: json(&m)?, note: None, affected })
-        })
+        self.track(
+            "get_message",
+            uids_desc(&p.mailbox, &[p.uid]),
+            false,
+            async {
+                let m = self
+                    .mail
+                    .get_message(&p.mailbox, p.uid)
+                    .await
+                    .map_err(err)?;
+                let affected = vec![AffectedMsg {
+                    uid: m.uid,
+                    from: m.from.clone(),
+                    subject: m.subject.clone(),
+                }];
+                Ok(Outcome {
+                    json: json(&m)?,
+                    note: None,
+                    affected,
+                })
+            },
+        )
         .await
     }
 
     #[tool(
         description = "Add a Proton label to messages. The messages stay where they are. The label must exist (see create_label).",
-        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true)
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
     )]
     async fn add_label(&self, Parameters(p): Parameters<AddLabelParams>) -> Result<String, String> {
-        let summary = format!("{} → Labels/{}", uids_desc(&p.mailbox, &p.uids), p.label.trim_start_matches(bridge::LABEL_PREFIX));
+        let summary = format!(
+            "{} → Labels/{}",
+            uids_desc(&p.mailbox, &p.uids),
+            p.label.trim_start_matches(bridge::LABEL_PREFIX)
+        );
         self.track("add_label", summary, p.dry_run, async {
             let target = bridge::label_mailbox(&p.label).map_err(err)?;
-            let msgs = self.mail.copy(&p.mailbox, &p.uids, &target, p.uidvalidity, p.dry_run).await.map_err(err)?;
+            let msgs = self
+                .mail
+                .copy(&p.mailbox, &p.uids, &target, p.uidvalidity, p.dry_run)
+                .await
+                .map_err(err)?;
             report(format!("add label {target}"), p.dry_run, msgs)
         })
         .await
@@ -306,14 +366,25 @@ impl MailServer {
 
     #[tool(
         description = "Remove a Proton label from messages. Only the label is removed; the messages are not deleted. UIDs must come from the label's mailbox 'Labels/<name>'.",
-        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true)
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
     )]
-    async fn remove_label(&self, Parameters(p): Parameters<RemoveLabelParams>) -> Result<String, String> {
+    async fn remove_label(
+        &self,
+        Parameters(p): Parameters<RemoveLabelParams>,
+    ) -> Result<String, String> {
         let label = p.label.trim_start_matches(bridge::LABEL_PREFIX).to_string();
         let summary = uids_desc(&format!("Labels/{label}"), &p.uids);
         self.track("remove_label", summary, p.dry_run, async {
             let label_box = bridge::label_mailbox(&p.label).map_err(err)?;
-            let msgs = self.mail.remove_from_label(&label_box, &p.uids, p.uidvalidity, p.dry_run).await.map_err(err)?;
+            let msgs = self
+                .mail
+                .remove_from_label(&label_box, &p.uids, p.uidvalidity, p.dry_run)
+                .await
+                .map_err(err)?;
             report(format!("remove label {label_box}"), p.dry_run, msgs)
         })
         .await
@@ -327,7 +398,11 @@ impl MailServer {
         let summary = format!("{} → {}", uids_desc(&p.mailbox, &p.uids), p.target);
         self.track("move_messages", summary, p.dry_run, async {
             let target = bridge::folder_mailbox(&p.target).map_err(err)?;
-            let msgs = self.mail.move_to(&p.mailbox, &p.uids, &target, p.uidvalidity, p.dry_run).await.map_err(err)?;
+            let msgs = self
+                .mail
+                .move_to(&p.mailbox, &p.uids, &target, p.uidvalidity, p.dry_run)
+                .await
+                .map_err(err)?;
             report(format!("move to {target}"), p.dry_run, msgs)
         })
         .await
@@ -337,11 +412,29 @@ impl MailServer {
         description = "Move messages to Archive.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
-    async fn archive_messages(&self, Parameters(p): Parameters<MessagesParams>) -> Result<String, String> {
-        self.track("archive_messages", uids_desc(&p.mailbox, &p.uids), p.dry_run, async {
-            let msgs = self.mail.move_to(&p.mailbox, &p.uids, bridge::ARCHIVE, p.uidvalidity, p.dry_run).await.map_err(err)?;
-            report("move to Archive".into(), p.dry_run, msgs)
-        })
+    async fn archive_messages(
+        &self,
+        Parameters(p): Parameters<MessagesParams>,
+    ) -> Result<String, String> {
+        self.track(
+            "archive_messages",
+            uids_desc(&p.mailbox, &p.uids),
+            p.dry_run,
+            async {
+                let msgs = self
+                    .mail
+                    .move_to(
+                        &p.mailbox,
+                        &p.uids,
+                        bridge::ARCHIVE,
+                        p.uidvalidity,
+                        p.dry_run,
+                    )
+                    .await
+                    .map_err(err)?;
+                report("move to Archive".into(), p.dry_run, msgs)
+            },
+        )
         .await
     }
 
@@ -349,17 +442,33 @@ impl MailServer {
         description = "Move messages to Trash (recoverable; nothing is permanently deleted).",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
-    async fn trash_messages(&self, Parameters(p): Parameters<MessagesParams>) -> Result<String, String> {
-        self.track("trash_messages", uids_desc(&p.mailbox, &p.uids), p.dry_run, async {
-            let msgs = self.mail.move_to(&p.mailbox, &p.uids, bridge::TRASH, p.uidvalidity, p.dry_run).await.map_err(err)?;
-            report("move to Trash".into(), p.dry_run, msgs)
-        })
+    async fn trash_messages(
+        &self,
+        Parameters(p): Parameters<MessagesParams>,
+    ) -> Result<String, String> {
+        self.track(
+            "trash_messages",
+            uids_desc(&p.mailbox, &p.uids),
+            p.dry_run,
+            async {
+                let msgs = self
+                    .mail
+                    .move_to(&p.mailbox, &p.uids, bridge::TRASH, p.uidvalidity, p.dry_run)
+                    .await
+                    .map_err(err)?;
+                report("move to Trash".into(), p.dry_run, msgs)
+            },
+        )
         .await
     }
 
     #[tool(
         description = "Mark messages read/unread and/or starred/unstarred.",
-        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true)
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
     )]
     async fn set_flags(&self, Parameters(p): Parameters<FlagsParams>) -> Result<String, String> {
         let (mut add, mut remove) = (Vec::new(), Vec::new());
@@ -393,7 +502,11 @@ impl MailServer {
 
     #[tool(
         description = "Create a new Proton label.",
-        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false)
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
     )]
     async fn create_label(&self, Parameters(p): Parameters<NameParams>) -> Result<String, String> {
         self.track("create_label", p.name.clone(), false, async {
@@ -406,7 +519,11 @@ impl MailServer {
 
     #[tool(
         description = "Create a new custom folder (Folders/<name>).",
-        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false)
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
     )]
     async fn create_folder(&self, Parameters(p): Parameters<NameParams>) -> Result<String, String> {
         self.track("create_folder", p.name.clone(), false, async {
@@ -422,7 +539,11 @@ impl MailServer {
 
     #[tool(
         description = "Save a plain-text draft in Drafts (it is NOT sent; the user reviews and sends it in Proton Mail). With reply_to, it becomes a threaded reply.",
-        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false)
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
     )]
     async fn create_draft(&self, Parameters(p): Parameters<DraftParams>) -> Result<String, String> {
         let summary = match &p.reply_to {
@@ -434,9 +555,12 @@ impl MailServer {
                 Some(r) => Some(self.mail.raw(&r.mailbox, r.uid).await.map_err(err)?),
                 None => None,
             };
-            let raw = build_draft(self.mail.username(), &p.draft, original.as_deref()).map_err(err)?;
+            let raw =
+                build_draft(self.mail.username(), &p.draft, original.as_deref()).map_err(err)?;
             self.mail.append_draft(&raw).await.map_err(err)?;
-            Ok(Outcome::text("draft saved in Drafts – review and send it in Proton Mail".into()))
+            Ok(Outcome::text(
+                "draft saved in Drafts – review and send it in Proton Mail".into(),
+            ))
         })
         .await
     }
@@ -446,7 +570,10 @@ impl MailServer {
 impl ServerHandler for MailServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
+            .with_server_info(Implementation::new(
+                env!("CARGO_PKG_NAME"),
+                env!("CARGO_PKG_VERSION"),
+            ))
             .with_instructions(INSTRUCTIONS)
     }
 }
@@ -460,15 +587,28 @@ mod tests {
     fn tools_are_registered() {
         let cfg = Config::from_toml_str("username = \"me\"\naccept_invalid_certs = true").unwrap();
         let server = MailServer::new(Mail::new(cfg, "pw".into(), crate::monitor::Hub::new()));
-        let mut names: Vec<String> =
-            server.tool_router.list_all().into_iter().map(|t| t.name.to_string()).collect();
+        let mut names: Vec<String> = server
+            .tool_router
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
         names.sort();
         assert_eq!(
             names,
             [
-                "add_label", "archive_messages", "create_draft", "create_folder", "create_label",
-                "get_message", "list_mailboxes", "move_messages", "remove_label", "search_messages",
-                "set_flags", "trash_messages",
+                "add_label",
+                "archive_messages",
+                "create_draft",
+                "create_folder",
+                "create_label",
+                "get_message",
+                "list_mailboxes",
+                "move_messages",
+                "remove_label",
+                "search_messages",
+                "set_flags",
+                "trash_messages",
             ]
         );
     }
@@ -477,10 +617,16 @@ mod tests {
     async fn failed_tool_call_is_published_to_monitor() {
         use crate::monitor::Event;
         // port 1: nothing listens, so the call fails fast
-        let cfg = Config::from_toml_str("username = \"me\"\nport = 1\naccept_invalid_certs = true").unwrap();
+        let cfg = Config::from_toml_str("username = \"me\"\nport = 1\naccept_invalid_certs = true")
+            .unwrap();
         let hub = crate::monitor::Hub::new();
         let server = MailServer::new(Mail::new(cfg, "pw".into(), hub.clone()));
-        let p = MessagesParams { mailbox: "INBOX".into(), uids: vec![3, 4], uidvalidity: None, dry_run: true };
+        let p = MessagesParams {
+            mailbox: "INBOX".into(),
+            uids: vec![3, 4],
+            uidvalidity: None,
+            dry_run: true,
+        };
         assert!(server.trash_messages(Parameters(p)).await.is_err());
         let (snap, _) = hub.subscribe();
         let tool = snap
@@ -493,7 +639,11 @@ mod tests {
         assert_eq!(tool.tool, "trash_messages");
         assert!(!tool.ok && tool.dry_run);
         assert!(tool.summary.contains("INBOX"), "{}", tool.summary);
-        assert!(tool.error.as_deref().unwrap().contains("Bridge"), "{:?}", tool.error);
+        assert!(
+            tool.error.as_deref().unwrap().contains("Bridge"),
+            "{:?}",
+            tool.error
+        );
     }
 
     #[test]
