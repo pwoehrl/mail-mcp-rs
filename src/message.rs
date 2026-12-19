@@ -17,6 +17,9 @@ pub struct MessageSummary {
     pub flags: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
+    /// Used internally to find the same message in another mailbox.
+    #[serde(skip)]
+    pub message_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -112,6 +115,7 @@ pub fn summarize(
         subject: m.and_then(|m| m.subject()).unwrap_or_default().to_string(),
         flags,
         snippet,
+        message_id: m.and_then(|m| m.message_id()).map(str::to_string),
     }
 }
 
@@ -180,12 +184,79 @@ fn new_message_id(from: &str) -> String {
 }
 
 /// RFC 5322 bytes for a draft. With `reply_to`, threads it as a reply.
+/// Parses `local@domain.tld` or `Name <local@domain.tld>` into
+/// (display name, address). A plausibility check, not full RFC 5322:
+/// it catches typos and lists pasted into one entry.
+fn parse_address(s: &str) -> Option<(Option<String>, String)> {
+    let s = s.trim();
+    let (name, addr) = match s.strip_suffix('>').and_then(|r| r.rsplit_once('<')) {
+        Some((name, addr)) => {
+            let name = name.trim();
+            let name = name
+                .strip_prefix('"')
+                .and_then(|n| n.strip_suffix('"'))
+                .unwrap_or(name)
+                .trim();
+            if name.contains(['<', '>']) {
+                return None;
+            }
+            ((!name.is_empty()).then(|| name.to_string()), addr)
+        }
+        None => (None, s),
+    };
+    if addr
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || "<>(),;:\"[]\\".contains(c))
+    {
+        return None;
+    }
+    let (local, domain) = addr.split_once('@')?;
+    let labels: Vec<&str> = domain.split('.').collect();
+    if local.is_empty()
+        || labels.len() < 2
+        || labels.iter().any(|l| l.is_empty() || l.contains('@'))
+    {
+        return None;
+    }
+    Some((name, addr.to_string()))
+}
+
+fn address_list(
+    addrs: Vec<(Option<String>, String)>,
+) -> mail_builder::headers::address::Address<'static> {
+    mail_builder::headers::address::Address::new_list(
+        addrs
+            .into_iter()
+            .map(|(n, a)| mail_builder::headers::address::Address::new_address(n, a))
+            .collect(),
+    )
+}
+
 pub fn build_draft(
     from: &str,
     req: &DraftRequest,
     reply_to: Option<&[u8]>,
 ) -> anyhow::Result<Vec<u8>> {
-    let mut to: Vec<String> = req.to.clone();
+    let mut invalid = Vec::new();
+    let mut check = |list: &[String]| -> Vec<(Option<String>, String)> {
+        list.iter()
+            .filter_map(|a| {
+                let parsed = parse_address(a);
+                if parsed.is_none() {
+                    invalid.push(format!("{a:?}"));
+                }
+                parsed
+            })
+            .collect()
+    };
+    let mut to = check(&req.to);
+    let cc = check(&req.cc);
+    if !invalid.is_empty() {
+        anyhow::bail!(
+            "invalid e-mail address(es): {} – expected local@domain.tld or Name <local@domain.tld>",
+            invalid.join(", ")
+        );
+    }
     let mut subject = req.subject.trim().to_string();
     let mut in_reply_to: Option<String> = None;
     let mut references: Vec<String> = Vec::new();
@@ -195,7 +266,11 @@ pub fn build_draft(
         if to.is_empty() {
             let target = orig.reply_to().or_else(|| orig.from());
             if let Some(a) = target {
-                to.extend(a.iter().filter_map(|x| x.address()).map(str::to_string));
+                to.extend(
+                    a.iter()
+                        .filter_map(|x| x.address())
+                        .map(|x| (None, x.to_string())),
+                );
             }
         }
         if subject.is_empty() {
@@ -221,11 +296,11 @@ pub fn build_draft(
     let mut b = MessageBuilder::new()
         .message_id(new_message_id(from))
         .from(from.to_string())
-        .to(to)
+        .to(address_list(to))
         .subject(subject)
         .text_body(req.body.clone());
-    if !req.cc.is_empty() {
-        b = b.cc(req.cc.clone());
+    if !cc.is_empty() {
+        b = b.cc(address_list(cc));
     }
     if let Some(id) = in_reply_to {
         b = b.in_reply_to(id).references(references);
@@ -345,5 +420,60 @@ JVBERi0xLjQK\r\n\
             ..Default::default()
         };
         assert!(build_draft("me@proton.me", &req, None).is_err());
+    }
+
+    #[test]
+    fn draft_rejects_invalid_addresses() {
+        let req = DraftRequest {
+            to: vec!["ok@example.com".into(), "kaputt".into()],
+            cc: vec!["a@b".into()],
+            body: "x".into(),
+            ..Default::default()
+        };
+        let err = build_draft("me@proton.me", &req, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("\"kaputt\""), "{err}");
+        assert!(err.contains("\"a@b\""), "{err}");
+        assert!(!err.contains("ok@example.com"), "{err}");
+    }
+
+    #[test]
+    fn draft_accepts_display_name_addresses() {
+        let req = DraftRequest {
+            to: vec!["Alice Muster <alice@example.com>".into()],
+            body: "x".into(),
+            ..Default::default()
+        };
+        let raw = String::from_utf8(build_draft("me@proton.me", &req, None).unwrap()).unwrap();
+        let to = raw.lines().find(|l| l.starts_with("To:")).unwrap();
+        assert!(to.contains("Alice Muster"), "{to}");
+        assert!(to.contains("<alice@example.com>"), "{to}");
+        assert!(!to.contains("<Alice"), "{to}");
+    }
+
+    #[test]
+    fn address_check() {
+        for ok in [
+            "a@b.de",
+            "x.y+z@sub.example.org",
+            "Name <a@b.de>",
+            "\"N, M\" <a@b.de>",
+        ] {
+            assert!(parse_address(ok).is_some(), "{ok}");
+        }
+        for bad in [
+            "",
+            "a",
+            "a@b",
+            "@b.de",
+            "a@.de",
+            "a b@c.de",
+            "a@b.de, c@d.de",
+            "Name <a@b.de",
+            "a@@b.de",
+        ] {
+            assert!(parse_address(bad).is_none(), "{bad}");
+        }
     }
 }
