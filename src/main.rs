@@ -19,13 +19,22 @@ const USAGE: &str = "\
 mail-mcp-rs – MCP server for Proton Mail Bridge (stdio)
 
 USAGE:
-    mail-mcp-rs [--config <path>]
+    mail-mcp-rs [--config <path>]     MCP server (started by Claude)
+    mail-mcp-rs monitor               live view of a running server
 
 Config default: $XDG_CONFIG_HOME/mail-mcp-rs/config.toml (or ~/.config/…)
 Password: environment variable MAIL_MCP_PASSWORD (the Bridge password)";
 
-fn parse_args() -> anyhow::Result<Option<PathBuf>> {
-    let mut args = std::env::args().skip(1);
+enum Command {
+    Serve(Option<PathBuf>),
+    Monitor,
+}
+
+fn parse_args() -> anyhow::Result<Command> {
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().map(String::as_str) == Some("monitor") {
+        return Ok(Command::Monitor);
+    }
     let mut config = None;
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -41,11 +50,19 @@ fn parse_args() -> anyhow::Result<Option<PathBuf>> {
             other => bail!("unknown argument {other:?}\n\n{USAGE}"),
         }
     }
-    Ok(config)
+    Ok(Command::Serve(config))
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let config_path = match parse_args()? {
+        Command::Serve(p) => p,
+        #[cfg(unix)]
+        Command::Monitor => return monitor::tui::run(&monitor::socket::socket_path()).await,
+        #[cfg(not(unix))]
+        Command::Monitor => bail!("the monitor needs Unix domain sockets (Linux/macOS)"),
+    };
+
     // stdout carries the MCP protocol; logs go to stderr.
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
@@ -53,7 +70,6 @@ async fn main() -> anyhow::Result<()> {
         .with_ansi(false)
         .init();
 
-    let config_path = parse_args()?;
     let cfg = config::Config::load(config_path.as_deref())?;
     let password = cfg.resolve_password()?;
     // Fail on a bad TLS setup now rather than on the first tool call.

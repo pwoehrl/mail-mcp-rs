@@ -76,6 +76,39 @@ claude mcp add proton-mail -e MAIL_MCP_PASSWORD='<bridge-passwort>' -- /pfad/zu/
 Beide Varianten legen das Bridge-Passwort im Klartext in der Client-Konfiguration ab.
 Das Bridge-Passwort gilt nur lokal für die Bridge, nicht für dein Proton-Konto.
 
+## Monitor (Terminal-Oberfläche)
+
+Während Claude den Server benutzt, kannst du in einem beliebigen Terminal zusehen:
+
+```sh
+mail-mcp-rs monitor
+```
+
+```
+┌ mail-mcp-rs monitor 0.1.0 ───────────────────────────────────────────────────────┐
+│● verbunden   127.0.0.1:1143   STARTTLS   Zertifikat gepinnt                       │
+│Konto: du@proton.me   seit 18:22:14   Reconnects: 1   MOVE ✓  UIDPLUS ✓            │
+│Tool-Aufrufe: 23   Änderungen: 4   Fehler: 1                                       │
+└──────────────────────────────────────────────────────────────────────────────────┘
+┌ Protokoll ───────────────────────────────────────────────────────────────────────┐
+│18:24:02  search_messages  INBOX from="amazon" → 12 Treffer  ✓  140 ms             │
+│18:24:09  add_label        INBOX 3 UIDs → Labels/Rechnungen → 3 Mail(s)  (dry_run) │
+│18:24:15  add_label        INBOX 3 UIDs → Labels/Rechnungen → 3 Mail(s)  ✓  210 ms │
+│18:25:40  ⚠ connection to the Bridge lost, reconnecting                            │
+└──────────────────────────────────────────────────────────────────────────────────┘
+ q Beenden  ↑↓ Scrollen  Enter Details  i IMAP-Befehle ein  │ folgt
+```
+
+- **Enter** zeigt Details zu einem Eintrag (betroffene Mails mit Absender und Betreff, Fehlertext).
+- **i** blendet die gesendeten IMAP-Befehle ein. Das Login wird als `LOGIN <redacted>` angezeigt,
+  Entwurfsinhalte als `[n bytes literal]`. Antworten des Servers (also Mail-Inhalte) erscheinen nie.
+- Der Monitor kann vor oder nach dem Server gestartet werden und verbindet sich selbst neu.
+  Er zeigt die letzten 500 Ereignisse rückwirkend.
+- Er liest über einen lokalen Unix-Socket (`$XDG_RUNTIME_DIR/mail-mcp-rs/monitor.sock`, sonst
+  `/tmp/mail-mcp-rs-<uid>/`, Verzeichnisrechte 0700). Nur Linux/macOS.
+  Abschalten mit `monitor = false` in der Config.
+- Laufen zwei Server gleichzeitig, bekommt nur der erste den Monitor.
+
 ## Datenschutz
 
 Proton verschlüsselt Ende-zu-Ende. Alles, was die KI über diesen Server liest, geht

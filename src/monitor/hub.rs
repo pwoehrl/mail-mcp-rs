@@ -103,6 +103,7 @@ impl Hub {
         let _ = self.tx.send(Event::Status(inner.status.clone()));
     }
 
+    #[cfg(test)]
     pub fn status(&self) -> StatusInfo {
         self.lock().status.clone()
     }

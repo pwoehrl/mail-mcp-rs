@@ -5,6 +5,8 @@ pub mod hub;
 #[cfg(unix)]
 pub mod socket;
 pub mod tap;
+#[cfg(unix)]
+pub mod tui;
 
 pub use hub::{AffectedMsg, ConnState, Event, Hub, StatusInfo, ToolEvent};
 
