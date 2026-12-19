@@ -59,7 +59,16 @@ async fn main() -> anyhow::Result<()> {
     // Fail on a bad TLS setup now rather than on the first tool call.
     tls::client_config(&cfg)?;
 
-    let server = server::MailServer::new(imap::Mail::new(cfg, password));
+    let hub = monitor::Hub::new();
+    #[cfg(unix)]
+    if cfg.monitor {
+        let path = monitor::socket::socket_path();
+        match monitor::socket::serve(hub.clone(), &path).await {
+            Ok(_) => tracing::info!("monitor socket at {}", path.display()),
+            Err(e) => tracing::warn!("monitor disabled: {e:#}"),
+        }
+    }
+    let server = server::MailServer::new(imap::Mail::new(cfg, password, hub.clone()));
     let running = server.serve(stdio()).await.context("MCP server failed to start")?;
     running.waiting().await?;
     Ok(())

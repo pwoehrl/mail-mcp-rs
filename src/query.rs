@@ -32,6 +32,25 @@ pub struct SearchCriteria {
     pub flagged: Option<bool>,
 }
 
+/// Short human-readable form for the monitor, e.g. `from="bob" unread`.
+pub fn describe(c: &SearchCriteria) -> String {
+    let mut parts = Vec::new();
+    for (k, v) in [("from", &c.from), ("to", &c.to), ("subject", &c.subject), ("text", &c.text), ("since", &c.since), ("before", &c.before)] {
+        if let Some(v) = v {
+            parts.push(format!("{k}={v:?}"));
+        }
+    }
+    match c.unread {
+        Some(true) => parts.push("ungelesen".into()),
+        Some(false) => parts.push("gelesen".into()),
+        None => {}
+    }
+    if c.flagged == Some(true) {
+        parts.push("Stern".into());
+    }
+    parts.join(" ")
+}
+
 pub fn to_imap_search(c: &SearchCriteria) -> anyhow::Result<String> {
     let mut parts: Vec<String> = Vec::new();
     let mut non_ascii = false;

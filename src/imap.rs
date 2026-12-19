@@ -15,10 +15,11 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use crate::bridge::{self, MailboxKind};
 use crate::config::{Config, TlsMode};
 use crate::message::{self, FullMessage, MessageSummary};
+use crate::monitor::{ConnState, Hub, tap::Tap};
 use crate::query::{self, SearchCriteria};
 use crate::tls;
 
-type Session = async_imap::Session<TlsStream<TcpStream>>;
+type Session = async_imap::Session<Tap<TlsStream<TcpStream>>>;
 
 const SUMMARY_FETCH: &str = "(UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.4096>)";
 const HEADER_FETCH: &str = "(UID FLAGS BODY.PEEK[HEADER])";
@@ -52,6 +53,7 @@ pub struct Mail {
     cfg: Config,
     password: String,
     conn: Mutex<Option<Conn>>,
+    hub: Arc<Hub>,
 }
 
 fn flag_str(f: &Flag<'_>) -> String {
@@ -77,8 +79,30 @@ fn is_connection_error(e: &anyhow::Error) -> bool {
 }
 
 impl Mail {
-    pub fn new(cfg: Config, password: String) -> Self {
-        Self { cfg, password, conn: Mutex::new(None) }
+    pub fn new(cfg: Config, password: String, hub: Arc<Hub>) -> Self {
+        hub.update_status(|s| {
+            s.host = cfg.host.clone();
+            s.port = cfg.port;
+            s.tls = match cfg.tls {
+                TlsMode::Starttls => "STARTTLS".into(),
+                TlsMode::Tls => "TLS".into(),
+            };
+            s.pinned = cfg.cert_path.is_some();
+            s.account = cfg.username.clone();
+        });
+        Self { cfg, password, conn: Mutex::new(None), hub }
+    }
+
+    pub fn hub(&self) -> &Arc<Hub> {
+        &self.hub
+    }
+
+    fn mark_disconnected(&self, why: &str) {
+        self.hub.update_status(|s| {
+            s.state = ConnState::Disconnected;
+            s.last_error = Some(why.to_string());
+        });
+        self.hub.log("warn", why);
     }
 
     pub fn username(&self) -> &str {
@@ -114,11 +138,11 @@ impl Mail {
                     .context("STARTTLS failed")?;
                 let tcp = plain.into_inner();
                 let tls = connector.connect(server_name, tcp).await.context("TLS handshake failed")?;
-                async_imap::Client::new(tls)
+                async_imap::Client::new(Tap::new(tls, self.hub.clone()))
             }
             TlsMode::Tls => {
                 let tls = connector.connect(server_name, tcp).await.context("TLS handshake failed")?;
-                let mut c = async_imap::Client::new(tls);
+                let mut c = async_imap::Client::new(Tap::new(tls, self.hub.clone()));
                 c.read_response().await?.context("server sent no greeting")?;
                 c
             }
@@ -151,13 +175,43 @@ impl Mail {
             let alive = matches!(timeout(short, c.session.noop()).await, Ok(Ok(())));
             if !alive {
                 tracing::warn!("IMAP connection lost, reconnecting");
+                self.mark_disconnected("connection to the Bridge lost, reconnecting");
                 *guard = None;
             }
         }
         if guard.is_none() {
-            let conn = timeout(short, self.connect())
-                .await
-                .map_err(|_| anyhow!("connecting to the Bridge timed out after {}s", short.as_secs()))??;
+            self.hub.update_status(|s| s.state = ConnState::Connecting);
+            let conn = match timeout(short, self.connect()).await {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    let msg = format!("{e:#}");
+                    self.hub.update_status(|s| {
+                        s.state = ConnState::Error;
+                        s.last_error = Some(msg.clone());
+                    });
+                    self.hub.log("error", msg);
+                    return Err(e);
+                }
+                Err(_) => {
+                    let msg = format!("connecting to the Bridge timed out after {}s", short.as_secs());
+                    self.hub.update_status(|s| {
+                        s.state = ConnState::Error;
+                        s.last_error = Some(msg.clone());
+                    });
+                    bail!(msg);
+                }
+            };
+            let (has_move, has_uidplus) = (conn.has_move, conn.has_uidplus);
+            self.hub.update_status(|s| {
+                if s.since.is_some() {
+                    s.reconnects += 1;
+                }
+                s.state = ConnState::Connected;
+                s.since = Some(crate::monitor::now());
+                s.has_move = has_move;
+                s.has_uidplus = has_uidplus;
+                s.last_error = None;
+            });
             *guard = Some(conn);
         }
         let conn = guard.as_mut().expect("connection present");
@@ -165,6 +219,7 @@ impl Mail {
             Ok(r) => r,
             Err(_) => {
                 *guard = None;
+                self.mark_disconnected("IMAP operation timed out, connection dropped");
                 bail!(
                     "IMAP operation timed out after {}s; a change may or may not have been applied – check before retrying",
                     long.as_secs()
@@ -176,6 +231,7 @@ impl Mail {
             && is_connection_error(e)
         {
             *guard = None;
+            self.mark_disconnected("connection to the Bridge lost");
         }
         result
     }
@@ -573,7 +629,7 @@ mod tests {
             path.to_str().unwrap()
         ))
         .unwrap();
-        (Mail::new(cfg, "bridge-pw".into()), dir)
+        (Mail::new(cfg, "bridge-pw".into(), crate::monitor::Hub::new()), dir)
     }
 
     mod tempdir {
@@ -703,5 +759,31 @@ mod tests {
             .expect("lock released")
             .unwrap();
         assert_eq!(boxes.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn monitor_sees_status_and_redacted_commands() {
+        use crate::monitor::{ConnState, Event};
+        let fake = fake_server(Some(3)).await;
+        let (mail, _d) = mail_for(&fake, &fake.cert_pem);
+        mail.list_mailboxes().await.unwrap();
+        let st = mail.hub().status();
+        assert_eq!(st.state, ConnState::Connected);
+        assert!(st.has_move && st.has_uidplus && st.pinned);
+        assert_eq!(st.account, "me@proton.me");
+        mail.list_mailboxes().await.unwrap(); // dropped → reconnect
+        assert_eq!(mail.hub().status().reconnects, 1);
+        let (snap, _) = mail.hub().subscribe();
+        let lines: Vec<String> = snap
+            .iter()
+            .filter_map(|e| match e {
+                Event::Imap { line, .. } => Some(line.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(lines.iter().any(|l| l.ends_with("LOGIN <redacted>")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("LIST")), "{lines:?}");
+        let all = serde_json::to_string(&snap).unwrap();
+        assert!(!all.contains("bridge-pw"));
     }
 }

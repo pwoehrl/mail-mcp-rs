@@ -35,6 +35,9 @@ pub struct Config {
     /// operation may take four times as long.
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
+    /// Serve live events for `mail-mcp-rs monitor` on a local Unix socket.
+    #[serde(default = "default_true")]
+    pub monitor: bool,
 }
 
 fn default_host() -> String {
@@ -48,6 +51,9 @@ fn default_snippet_chars() -> usize {
 }
 fn default_max_results() -> usize {
     50
+}
+fn default_true() -> bool {
+    true
 }
 fn default_timeout_secs() -> u64 {
     30
