@@ -1,0 +1,627 @@
+//! IMAP access to the Proton Mail Bridge.
+
+use std::sync::Arc;
+
+use anyhow::{Context, anyhow, bail};
+use async_imap::types::{Fetch, Flag, NameAttribute};
+use futures::TryStreamExt;
+use serde::Serialize;
+use tokio::net::TcpStream;
+use tokio::sync::Mutex;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::rustls::pki_types::ServerName;
+
+use crate::bridge::{self, MailboxKind};
+use crate::config::{Config, TlsMode};
+use crate::message::{self, FullMessage, MessageSummary};
+use crate::query::{self, SearchCriteria};
+use crate::tls;
+
+type Session = async_imap::Session<TlsStream<TcpStream>>;
+
+const SUMMARY_FETCH: &str = "(UID FLAGS BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.4096>)";
+const HEADER_FETCH: &str = "(UID FLAGS BODY.PEEK[HEADER])";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MailboxInfo {
+    pub name: String,
+    pub kind: MailboxKind,
+    pub total: Option<u32>,
+    pub unread: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchResult {
+    pub mailbox: String,
+    /// Number of messages matching, before `limit`.
+    pub total_matches: usize,
+    pub messages: Vec<MessageSummary>,
+}
+
+struct Conn {
+    session: Session,
+    has_move: bool,
+    has_uidplus: bool,
+}
+
+pub struct Mail {
+    cfg: Config,
+    password: String,
+    conn: Mutex<Option<Conn>>,
+}
+
+fn flag_str(f: &Flag<'_>) -> String {
+    match f {
+        Flag::Seen => "\\Seen".into(),
+        Flag::Answered => "\\Answered".into(),
+        Flag::Flagged => "\\Flagged".into(),
+        Flag::Deleted => "\\Deleted".into(),
+        Flag::Draft => "\\Draft".into(),
+        Flag::Recent => "\\Recent".into(),
+        Flag::MayCreate => "\\*".into(),
+        Flag::Custom(c) => c.to_string(),
+    }
+}
+
+fn is_connection_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<async_imap::error::Error>(),
+            Some(async_imap::error::Error::Io(_) | async_imap::error::Error::ConnectionLost)
+        ) || c.downcast_ref::<std::io::Error>().is_some()
+    })
+}
+
+impl Mail {
+    pub fn new(cfg: Config, password: String) -> Self {
+        Self { cfg, password, conn: Mutex::new(None) }
+    }
+
+    pub fn username(&self) -> &str {
+        &self.cfg.username
+    }
+
+    pub fn max_results(&self) -> usize {
+        self.cfg.max_results
+    }
+
+    async fn connect(&self) -> anyhow::Result<Conn> {
+        let cfg = &self.cfg;
+        let tls_cfg = Arc::new(tls::client_config(cfg)?);
+        let connector = TlsConnector::from(tls_cfg);
+        let server_name = ServerName::try_from(cfg.host.trim_matches(['[', ']']).to_string())
+            .with_context(|| format!("invalid host {:?}", cfg.host))?;
+        let tcp = TcpStream::connect((cfg.host.trim_matches(['[', ']']), cfg.port))
+            .await
+            .with_context(|| {
+                format!(
+                    "cannot connect to {}:{} – is Proton Mail Bridge running?",
+                    cfg.host, cfg.port
+                )
+            })?;
+
+        let client = match cfg.tls {
+            TlsMode::Starttls => {
+                let mut plain = async_imap::Client::new(tcp);
+                plain.read_response().await?.context("server sent no greeting")?;
+                plain
+                    .run_command_and_check_ok("STARTTLS", None)
+                    .await
+                    .context("STARTTLS failed")?;
+                let tcp = plain.into_inner();
+                let tls = connector.connect(server_name, tcp).await.context("TLS handshake failed")?;
+                async_imap::Client::new(tls)
+            }
+            TlsMode::Tls => {
+                let tls = connector.connect(server_name, tcp).await.context("TLS handshake failed")?;
+                let mut c = async_imap::Client::new(tls);
+                c.read_response().await?.context("server sent no greeting")?;
+                c
+            }
+        };
+
+        let mut session = client
+            .login(&cfg.username, &self.password)
+            .await
+            .map_err(|(e, _)| anyhow!(e))
+            .context("IMAP login failed – use the Bridge password, not your Proton password")?;
+        let caps = session.capabilities().await?;
+        let has_move = caps.has_str("MOVE");
+        let has_uidplus = caps.has_str("UIDPLUS");
+        tracing::info!(has_move, has_uidplus, "connected to {}:{}", cfg.host, cfg.port);
+        Ok(Conn { session, has_move, has_uidplus })
+    }
+
+    /// Runs `f` on a live connection. An existing connection is checked with
+    /// NOOP first and replaced if the Bridge dropped it. `f` itself is never
+    /// retried, so a mutation is applied at most once.
+    async fn with_conn<T>(
+        &self,
+        f: impl AsyncFnOnce(&mut Conn) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let mut guard = self.conn.lock().await;
+        if let Some(c) = guard.as_mut()
+            && c.session.noop().await.is_err()
+        {
+            tracing::warn!("IMAP connection lost, reconnecting");
+            *guard = None;
+        }
+        if guard.is_none() {
+            *guard = Some(self.connect().await?);
+        }
+        let conn = guard.as_mut().expect("connection present");
+        let result = f(conn).await;
+        while conn.session.unsolicited_responses.try_recv().is_ok() {}
+        if let Err(e) = &result
+            && is_connection_error(e)
+        {
+            *guard = None;
+        }
+        result
+    }
+
+    pub async fn list_mailboxes(&self) -> anyhow::Result<Vec<MailboxInfo>> {
+        self.with_conn(async |c| {
+            let names: Vec<(String, bool)> = c
+                .session
+                .list(Some(""), Some("*"))
+                .await?
+                .map_ok(|n| {
+                    let noselect = n.attributes().iter().any(|a| matches!(a, NameAttribute::NoSelect));
+                    (n.name().to_string(), noselect)
+                })
+                .try_collect()
+                .await?;
+            let mut out = Vec::new();
+            for (raw, noselect) in names {
+                if noselect {
+                    continue;
+                }
+                let name = bridge::decode_mailbox(&raw);
+                let status = c.session.status(&raw, "(MESSAGES UNSEEN)").await.ok();
+                out.push(MailboxInfo {
+                    kind: bridge::classify(&name),
+                    total: status.as_ref().map(|s| s.exists),
+                    unread: status.and_then(|s| s.unseen),
+                    name,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn fetch_summaries(
+        session: &mut Session,
+        mailbox: &str,
+        uid_set: &str,
+        query: &str,
+        snippet_chars: usize,
+    ) -> anyhow::Result<Vec<MessageSummary>> {
+        let fetches: Vec<Fetch> = session.uid_fetch(uid_set, query).await?.try_collect().await?;
+        Ok(fetches
+            .iter()
+            .filter_map(|f| {
+                let uid = f.uid?;
+                let mut raw = f.header()?.to_vec();
+                if let Some(t) = f.text() {
+                    raw.extend_from_slice(t);
+                }
+                Some(message::summarize(uid, mailbox, &raw, f.flags().map(|x| flag_str(&x)).collect(), snippet_chars))
+            })
+            .collect())
+    }
+
+    pub async fn search(
+        &self,
+        mailbox: &str,
+        criteria: &SearchCriteria,
+        limit: usize,
+    ) -> anyhow::Result<SearchResult> {
+        let q = query::to_imap_search(criteria)?;
+        let limit = limit.clamp(1, self.cfg.max_results);
+        let snippet_chars = self.cfg.snippet_chars;
+        let enc = bridge::encode_mailbox(mailbox);
+        self.with_conn(async |c| {
+            c.session.examine(&enc).await.with_context(|| format!("cannot open mailbox {mailbox:?}"))?;
+            let mut uids: Vec<u32> = c.session.uid_search(&q).await?.into_iter().collect();
+            uids.sort_unstable_by(|a, b| b.cmp(a));
+            let total_matches = uids.len();
+            uids.truncate(limit);
+            let mut messages = if uids.is_empty() {
+                Vec::new()
+            } else {
+                let set = bridge::uid_set(&uids)?;
+                Self::fetch_summaries(&mut c.session, mailbox, &set, SUMMARY_FETCH, snippet_chars).await?
+            };
+            messages.sort_by(|a, b| b.uid.cmp(&a.uid));
+            Ok(SearchResult { mailbox: mailbox.to_string(), total_matches, messages })
+        })
+        .await
+    }
+
+    async fn raw_message(session: &mut Session, uid: u32) -> anyhow::Result<(Vec<u8>, Vec<String>)> {
+        let fetches: Vec<Fetch> =
+            session.uid_fetch(uid.to_string(), "(UID FLAGS BODY.PEEK[])").await?.try_collect().await?;
+        let f = fetches
+            .iter()
+            .find(|f| f.uid == Some(uid))
+            .ok_or_else(|| anyhow!("message UID {uid} not found"))?;
+        let body = f.body().ok_or_else(|| anyhow!("server returned no body for UID {uid}"))?;
+        Ok((body.to_vec(), f.flags().map(|x| flag_str(&x)).collect()))
+    }
+
+    pub async fn get_message(&self, mailbox: &str, uid: u32) -> anyhow::Result<FullMessage> {
+        let enc = bridge::encode_mailbox(mailbox);
+        self.with_conn(async |c| {
+            c.session.examine(&enc).await.with_context(|| format!("cannot open mailbox {mailbox:?}"))?;
+            let (raw, flags) = Self::raw_message(&mut c.session, uid).await?;
+            Ok(message::parse_full(uid, mailbox, &raw, flags))
+        })
+        .await
+    }
+
+    /// Summaries (no snippet) of the given UIDs, used to report what a
+    /// mutation touches. Errors if any UID does not exist in `mailbox`.
+    async fn affected(session: &mut Session, mailbox: &str, uids: &[u32]) -> anyhow::Result<Vec<MessageSummary>> {
+        let set = bridge::uid_set(uids)?;
+        let found = Self::fetch_summaries(session, mailbox, &set, HEADER_FETCH, 0).await?;
+        let missing: Vec<u32> = uids.iter().copied().filter(|u| !found.iter().any(|m| m.uid == *u)).collect();
+        if !missing.is_empty() {
+            bail!("UIDs not found in {mailbox:?}: {missing:?}");
+        }
+        Ok(found)
+    }
+
+    /// Opens `mailbox` read-write, checks the UIDs and, unless `dry_run`,
+    /// runs `op` with the UID set. Returns the affected messages.
+    async fn mutate(
+        &self,
+        mailbox: &str,
+        uids: &[u32],
+        dry_run: bool,
+        op: impl AsyncFnOnce(&mut Conn, String) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Vec<MessageSummary>> {
+        let set = bridge::uid_set(uids)?;
+        let enc = bridge::encode_mailbox(mailbox);
+        self.with_conn(async |c| {
+            c.session.select(&enc).await.with_context(|| format!("cannot open mailbox {mailbox:?}"))?;
+            let affected = Self::affected(&mut c.session, mailbox, uids).await?;
+            if !dry_run {
+                op(c, set).await?;
+            }
+            Ok(affected)
+        })
+        .await
+    }
+
+    pub async fn copy(&self, mailbox: &str, uids: &[u32], target: &str, dry_run: bool) -> anyhow::Result<Vec<MessageSummary>> {
+        let target = bridge::encode_mailbox(target);
+        self.mutate(mailbox, uids, dry_run, async |c, set| {
+            c.session.uid_copy(&set, &target).await?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn move_to(&self, mailbox: &str, uids: &[u32], target: &str, dry_run: bool) -> anyhow::Result<Vec<MessageSummary>> {
+        if mailbox == target {
+            bail!("source and target mailbox are both {mailbox:?}");
+        }
+        let target = bridge::encode_mailbox(target);
+        self.mutate(mailbox, uids, dry_run, async |c, set| {
+            if c.has_move {
+                c.session.uid_mv(&set, &target).await?;
+                Ok(())
+            } else {
+                bail!("the server does not support IMAP MOVE; refusing to emulate it with EXPUNGE")
+            }
+        })
+        .await
+    }
+
+    /// Removes a Proton label: in a `Labels/…` mailbox, deleting a message
+    /// only removes that label (the message itself stays).
+    pub async fn remove_from_label(&self, label_mailbox: &str, uids: &[u32], dry_run: bool) -> anyhow::Result<Vec<MessageSummary>> {
+        if bridge::classify(label_mailbox) != MailboxKind::Label {
+            bail!("{label_mailbox:?} is not a label mailbox");
+        }
+        self.mutate(label_mailbox, uids, dry_run, async |c, set| {
+            if !c.has_uidplus {
+                bail!("the server does not support UIDPLUS; refusing a plain EXPUNGE");
+            }
+            c.session.uid_store(&set, "+FLAGS.SILENT (\\Deleted)").await?.try_collect::<Vec<_>>().await?;
+            c.session.uid_expunge(&set).await?.try_collect::<Vec<_>>().await?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn store_flags(
+        &self,
+        mailbox: &str,
+        uids: &[u32],
+        add: &[&str],
+        remove: &[&str],
+        dry_run: bool,
+    ) -> anyhow::Result<Vec<MessageSummary>> {
+        self.mutate(mailbox, uids, dry_run, async |c, set| {
+            if !add.is_empty() {
+                c.session.uid_store(&set, format!("+FLAGS.SILENT ({})", add.join(" "))).await?.try_collect::<Vec<_>>().await?;
+            }
+            if !remove.is_empty() {
+                c.session.uid_store(&set, format!("-FLAGS.SILENT ({})", remove.join(" "))).await?.try_collect::<Vec<_>>().await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn create_mailbox(&self, name: &str) -> anyhow::Result<()> {
+        let enc = bridge::encode_mailbox(name);
+        self.with_conn(async |c| {
+            c.session.create(&enc).await.with_context(|| format!("cannot create {name:?}"))?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Raw bytes of a message, for building a reply.
+    pub async fn raw(&self, mailbox: &str, uid: u32) -> anyhow::Result<Vec<u8>> {
+        let enc = bridge::encode_mailbox(mailbox);
+        self.with_conn(async |c| {
+            c.session.examine(&enc).await.with_context(|| format!("cannot open mailbox {mailbox:?}"))?;
+            Ok(Self::raw_message(&mut c.session, uid).await?.0)
+        })
+        .await
+    }
+
+    pub async fn append_draft(&self, raw: &[u8]) -> anyhow::Result<()> {
+        let drafts = bridge::encode_mailbox(bridge::DRAFTS);
+        self.with_conn(async |c| {
+            c.session
+                .append(&drafts, Some("(\\Draft \\Seen)"), None, raw)
+                .await
+                .context("cannot save draft")?;
+            Ok(())
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Scripted fake IMAP server (STARTTLS, self-signed cert) standing in
+    //! for the Bridge. It checks the client's wire behaviour, not the
+    //! Bridge's semantics.
+
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    const HEADER: &str = "From: a@example.com\r\nSubject: Hi\r\n\r\n";
+
+    struct Fake {
+        port: u16,
+        cert_pem: String,
+        log: Arc<StdMutex<Vec<String>>>,
+    }
+
+    /// `drop_first_after`: close the first connection after this many
+    /// post-login commands (simulates a Bridge restart).
+    async fn fake_server(drop_first_after: Option<usize>) -> Fake {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap().self_signed(&key).unwrap();
+        let cert_pem = cert.pem();
+        #[allow(deprecated)]
+        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let server_cfg = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = Arc::new(StdMutex::new(Vec::new()));
+        let log2 = log.clone();
+        tokio::spawn(async move {
+            let mut conn_no = 0;
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else { return };
+                conn_no += 1;
+                let limit = if conn_no == 1 { drop_first_after } else { None };
+                let acceptor = acceptor.clone();
+                let log = log2.clone();
+                tokio::spawn(async move {
+                    let _ = serve(tcp, acceptor, log, limit).await;
+                });
+            }
+        });
+        Fake { port, cert_pem, log }
+    }
+
+    async fn serve(
+        tcp: TcpStream,
+        acceptor: TlsAcceptor,
+        log: Arc<StdMutex<Vec<String>>>,
+        limit: Option<usize>,
+    ) -> std::io::Result<()> {
+        let mut plain = BufReader::new(tcp);
+        plain.get_mut().write_all(b"* OK fake bridge ready\r\n").await?;
+        let mut line = String::new();
+        plain.read_line(&mut line).await?;
+        let tag = line.split_whitespace().next().unwrap_or("*").to_string();
+        assert!(line.to_ascii_uppercase().contains("STARTTLS"), "{line}");
+        plain.get_mut().write_all(format!("{tag} OK begin TLS\r\n").as_bytes()).await?;
+        let tls = acceptor.accept(plain.into_inner()).await?;
+        let mut s = BufReader::new(tls);
+        let mut after_login = 0usize;
+        loop {
+            let mut line = String::new();
+            if s.read_line(&mut line).await? == 0 {
+                return Ok(());
+            }
+            let line = line.trim_end().to_string();
+            let (tag, cmd) = line.split_once(' ').unwrap_or((&line, ""));
+            let (tag, cmd) = (tag.to_string(), cmd.to_string());
+            let upper = cmd.to_ascii_uppercase();
+            log.lock().unwrap().push(cmd.clone());
+            if !upper.starts_with("LOGIN") && !upper.starts_with("CAPABILITY") {
+                after_login += 1;
+                if limit.is_some_and(|l| after_login > l) {
+                    return Ok(()); // drop the connection
+                }
+            }
+            let reply = if upper.starts_with("LOGIN") {
+                format!("{tag} OK logged in\r\n")
+            } else if upper.starts_with("CAPABILITY") {
+                format!("* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n{tag} OK done\r\n")
+            } else if upper.starts_with("LIST") {
+                format!(
+                    "* LIST (\\Noselect) \"/\" \"Labels\"\r\n\
+                     * LIST () \"/\" \"INBOX\"\r\n\
+                     * LIST () \"/\" \"Labels/B&APw-cher\"\r\n{tag} OK done\r\n"
+                )
+            } else if upper.starts_with("STATUS") {
+                let name = cmd.split('"').nth(1).unwrap_or("").to_string();
+                format!("* STATUS \"{name}\" (MESSAGES 3 UNSEEN 1)\r\n{tag} OK done\r\n")
+            } else if upper.starts_with("SELECT") || upper.starts_with("EXAMINE") {
+                format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK [READ-WRITE] done\r\n")
+            } else if upper.starts_with("UID FETCH") {
+                format!(
+                    "* 1 FETCH (UID 5 FLAGS (\\Seen) BODY[HEADER] {{{}}}\r\n{HEADER})\r\n{tag} OK done\r\n",
+                    HEADER.len()
+                )
+            } else if upper.starts_with("APPEND") {
+                let n: usize = cmd.rsplit('{').next().unwrap().trim_end_matches('}').parse().unwrap();
+                s.get_mut().write_all(b"+ go ahead\r\n").await?;
+                let mut buf = vec![0; n];
+                s.read_exact(&mut buf).await?;
+                let mut rest = String::new();
+                s.read_line(&mut rest).await?;
+                log.lock().unwrap().push(String::from_utf8_lossy(&buf).into_owned());
+                format!("{tag} OK appended\r\n")
+            } else {
+                format!("{tag} OK done\r\n")
+            };
+            s.get_mut().write_all(reply.as_bytes()).await?;
+        }
+    }
+
+    fn mail_for(fake: &Fake, pem: &str) -> (Mail, tempdir::Dir) {
+        let dir = tempdir::Dir::new();
+        let path = dir.0.join("bridge.pem");
+        std::fs::write(&path, pem).unwrap();
+        let cfg = Config::from_toml_str(&format!(
+            "username = \"me@proton.me\"\nport = {}\ncert_path = {:?}",
+            fake.port,
+            path.to_str().unwrap()
+        ))
+        .unwrap();
+        (Mail::new(cfg, "bridge-pw".into()), dir)
+    }
+
+    mod tempdir {
+        pub struct Dir(pub std::path::PathBuf);
+        impl Dir {
+            pub fn new() -> Self {
+                let p = std::env::temp_dir().join(format!(
+                    "mail-mcp-test-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+                ));
+                std::fs::create_dir_all(&p).unwrap();
+                Dir(p)
+            }
+        }
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lists_mailboxes_over_starttls_with_pinned_cert() {
+        let fake = fake_server(None).await;
+        let (mail, _d) = mail_for(&fake, &fake.cert_pem);
+        let boxes = mail.list_mailboxes().await.unwrap();
+        let names: Vec<_> = boxes.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["INBOX", "Labels/Bücher"]);
+        assert_eq!(boxes[1].kind, MailboxKind::Label);
+        assert_eq!(boxes[1].total, Some(3));
+        assert_eq!(boxes[1].unread, Some(1));
+        let log = fake.log.lock().unwrap().clone();
+        assert!(log.iter().any(|c| c.contains("\"Labels/B&APw-cher\"")), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn wrong_pinned_cert_is_rejected() {
+        let fake = fake_server(None).await;
+        let other = fake_server(None).await;
+        let (mail, _d) = mail_for(&fake, &other.cert_pem);
+        let err = format!("{:#}", mail.list_mailboxes().await.unwrap_err());
+        assert!(err.contains("TLS"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn remove_label_uses_uid_expunge_only() {
+        let fake = fake_server(None).await;
+        let (mail, _d) = mail_for(&fake, &fake.cert_pem);
+        let affected = mail.remove_from_label("Labels/Bücher", &[5], false).await.unwrap();
+        assert_eq!(affected[0].subject, "Hi");
+        let log = fake.log.lock().unwrap().clone();
+        assert!(log.iter().any(|c| c.starts_with("SELECT \"Labels/B&APw-cher\"")), "{log:?}");
+        assert!(log.iter().any(|c| c == "UID EXPUNGE 5"), "{log:?}");
+        assert!(!log.iter().any(|c| c == "EXPUNGE"), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn dry_run_does_not_mutate() {
+        let fake = fake_server(None).await;
+        let (mail, _d) = mail_for(&fake, &fake.cert_pem);
+        mail.move_to("INBOX", &[5], "Archive", true).await.unwrap();
+        let log = fake.log.lock().unwrap().clone();
+        assert!(!log.iter().any(|c| c.starts_with("UID MOVE")), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn missing_uid_is_reported() {
+        let fake = fake_server(None).await;
+        let (mail, _d) = mail_for(&fake, &fake.cert_pem);
+        let err = mail.move_to("INBOX", &[5, 6], "Archive", false).await.unwrap_err().to_string();
+        assert!(err.contains("[6]"), "{err}");
+        let log = fake.log.lock().unwrap().clone();
+        assert!(!log.iter().any(|c| c.starts_with("UID MOVE")), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn draft_is_appended_with_draft_flag() {
+        let fake = fake_server(None).await;
+        let (mail, _d) = mail_for(&fake, &fake.cert_pem);
+        mail.append_draft(b"Subject: x\r\n\r\nbody\r\n").await.unwrap();
+        let log = fake.log.lock().unwrap().clone();
+        assert!(log.iter().any(|c| c.starts_with("APPEND \"Drafts\" (\\Draft \\Seen)")), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn reconnects_after_bridge_drops_connection() {
+        let fake = fake_server(Some(3)).await; // LIST + 2 STATUS, then drop
+        let (mail, _d) = mail_for(&fake, &fake.cert_pem);
+        mail.list_mailboxes().await.unwrap();
+        let again = mail.list_mailboxes().await.unwrap();
+        assert_eq!(again.len(), 2);
+        let logins = fake.log.lock().unwrap().iter().filter(|c| c.starts_with("LOGIN")).count();
+        assert_eq!(logins, 2);
+    }
+}
