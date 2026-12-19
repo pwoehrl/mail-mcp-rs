@@ -120,6 +120,7 @@ Alle Einstellungen:
 | `max_results` | `50` | höchstens so viele Mails pro Suche |
 | `timeout_secs` | `30` | Wartezeit für Verbindung/Login; eine einzelne Aktion darf 4× so lange dauern |
 | `monitor` | `true` | Live-Ansicht für `mail-mcp-rs monitor` bereitstellen |
+| `monitor_socket` | – | eigener Socket-Pfad für den Monitor (sonst `$XDG_RUNTIME_DIR/mail-mcp-rs/monitor.sock`) |
 
 Die Datei wird unter `$XDG_CONFIG_HOME/mail-mcp-rs/config.toml` gesucht, sonst unter
 `~/.config/mail-mcp-rs/config.toml`. Einen anderen Ort gibst du mit `--config <pfad>` an.
@@ -310,7 +311,14 @@ und zeigt rückwirkend die letzten 500 Ereignisse.
 - Er verbindet sich über einen lokalen Socket unter `$XDG_RUNTIME_DIR/mail-mcp-rs/` (sonst
   `/tmp/mail-mcp-rs-<uid>/`). Das Verzeichnis muss dir gehören und für andere gesperrt sein,
   sonst verweigert der Monitor die Verbindung.
-- Nur Linux und macOS. Laufen zwei Server gleichzeitig, bekommt nur der erste den Monitor.
+- Laufen zwei Server gleichzeitig (z. B. Claude Code und Claude Desktop), zeigt der Monitor den
+  ersten. Endet dieser, übernimmt der zweite nach wenigen Sekunden automatisch.
+- Nutzen Claude und dein Terminal unterschiedliche Pfade (anderes `XDG_RUNTIME_DIR` oder
+  `TMPDIR`), lege den Pfad fest: `monitor_socket = "…"` in der Config und
+  `mail-mcp-rs monitor --socket …` im Terminal.
+- `mail-mcp-rs monitor` braucht ein echtes Terminal. Schließen des Fensters oder `kill` stellt
+  das Terminal sauber wieder her.
+- Nur Linux und macOS.
 
 ## 8. Sicherheit und Datenschutz
 
@@ -351,9 +359,10 @@ Fehlermeldungen erscheinen bei Claude als Ergebnis des Tool-Aufrufs und im Monit
 | `… is not a valid target` | Ziel nicht erlaubt. `INBOX`, `Archive`, `Spam`, `Trash` oder eigenen Ordner nutzen. |
 | `the server does not support IMAP MOVE` / `UIDPLUS` | Die Gegenstelle kann das nicht. Bei der Bridge nicht erwartet, bitte melden. |
 | `IMAP operation timed out … check before retrying` | Bridge hing, etwa während einer Synchronisation. Prüfen, ob die Aktion durchging, dann erneut. |
-| Monitor zeigt „kein Server – warte …“ | Claude hat den Server noch nicht gestartet, oder Claude und dein Terminal nutzen ein anderes `XDG_RUNTIME_DIR`/`TMPDIR`. Der erwartete Socket-Pfad steht im Monitor. |
+| Monitor zeigt „kein Server – warte …“ | Claude hat den Server noch nicht gestartet, oder Claude und dein Terminal nutzen ein anderes `XDG_RUNTIME_DIR`/`TMPDIR`. Der erwartete Socket-Pfad steht im Monitor. Abhilfe: `monitor_socket` in der Config und `mail-mcp-rs monitor --socket <pfad>`. |
 | Monitor zeigt „Socket-Verzeichnis nicht vertrauenswürdig“ | Das Verzeichnis gehört nicht dir oder ist für andere offen. Verzeichnis prüfen und löschen. Danach legt der Server es beim nächsten Start neu an. |
-| Monitor meldet sich nicht, obwohl Claude läuft | `monitor = false` in der Config, oder ein zweiter Server hat den Socket schon belegt. |
+| Monitor meldet sich nicht, obwohl Claude läuft | `monitor = false` in der Config, oder ein anderer Server hält den Monitor. Der zweite übernimmt, sobald der erste endet. |
+| `mail-mcp-rs monitor needs a terminal` | Ausgabe ist umgeleitet (z. B. `| less`). Den Monitor direkt im Terminal starten. |
 
 Mehr Details liefern die Logs des Servers. Sie gehen auf stderr, die Stufe stellst du über
 `RUST_LOG` ein, z. B. `RUST_LOG=debug` als zusätzliche Umgebungsvariable in der

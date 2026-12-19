@@ -223,6 +223,7 @@ impl Mail {
                         "connecting to the Bridge timed out after {}s",
                         short.as_secs()
                     );
+                    self.hub.log("error", msg.clone());
                     self.hub.update_status(|s| {
                         s.state = ConnState::Error;
                         s.last_error = Some(msg.clone());
@@ -975,5 +976,22 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("LIST")), "{lines:?}");
         let all = serde_json::to_string(&snap).unwrap();
         assert!(!all.contains("bridge-pw"));
+    }
+
+    #[tokio::test]
+    async fn connect_timeout_is_logged_for_the_monitor() {
+        use crate::monitor::Event;
+        let fake = fake_server_with(Opts {
+            hang_first_on: Some("LOGIN"),
+            ..Default::default()
+        })
+        .await;
+        let (mail, _d) = mail_for(&fake, &fake.cert_pem);
+        assert!(mail.list_mailboxes().await.is_err());
+        let (snap, _) = mail.hub().subscribe();
+        assert!(
+            snap.iter().any(|e| matches!(e, Event::Log { level, msg, .. } if level == "error" && msg.contains("timed out"))),
+            "{snap:?}"
+        );
     }
 }

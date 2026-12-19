@@ -95,9 +95,16 @@ impl AppState {
         self.entries.push(e);
         if self.entries.len() > MAX_ENTRIES {
             let drop = self.entries.len() - MAX_ENTRIES;
+            // `selected` indexes the visible list, so only visible dropped
+            // entries shift it.
+            let show_imap = self.show_imap;
+            let dropped_visible = self.entries[..drop]
+                .iter()
+                .filter(|e| show_imap || !matches!(e, Entry::Imap { .. }))
+                .count();
             self.entries.drain(..drop);
             if let Some(sel) = self.selected.as_mut() {
-                *sel = sel.saturating_sub(drop);
+                *sel = sel.saturating_sub(dropped_visible);
             }
         }
     }
@@ -352,8 +359,9 @@ fn detail_lines(e: &Entry) -> Vec<Line<'static>> {
 }
 
 fn centered(area: Rect, pct_w: u16, pct_h: u16) -> Rect {
-    let w = area.width * pct_w / 100;
-    let h = area.height * pct_h / 100;
+    // u32 math: width * percent overflows u16 from about 820 columns.
+    let w = (u32::from(area.width) * u32::from(pct_w) / 100) as u16;
+    let h = (u32::from(area.height) * u32::from(pct_h) / 100) as u16;
     Rect {
         x: area.x + (area.width - w) / 2,
         y: area.y + (area.height - h) / 2,
@@ -426,6 +434,7 @@ pub fn render(state: &AppState, f: &mut Frame) {
 }
 
 enum Msg {
+    Quit,
     Key(KeyCode, KeyModifiers),
     Refused(String),
     Attached,
@@ -493,19 +502,45 @@ fn read_keys(tx: mpsc::UnboundedSender<Msg>) {
     }
 }
 
+fn init_terminal() -> anyhow::Result<ratatui::DefaultTerminal> {
+    use std::io::IsTerminal;
+    if !std::io::stdout().is_terminal() {
+        anyhow::bail!("`mail-mcp-rs monitor` needs a terminal (stdout is not a TTY)");
+    }
+    Ok(ratatui::try_init()?)
+}
+
 pub async fn run(path: &Path) -> anyhow::Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     tokio::spawn(read_socket(path.to_path_buf(), tx.clone()));
     let key_tx = tx.clone();
     std::thread::spawn(move || read_keys(key_tx));
+    // SIGTERM/SIGHUP (closing the terminal window, `kill`) must restore the
+    // terminal just like `q` does.
+    let sig_tx = tx.clone();
+    tokio::spawn(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut term), Ok(mut hup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) else {
+            return;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = hup.recv() => {}
+        }
+        let _ = sig_tx.send(Msg::Quit);
+    });
     drop(tx);
 
-    let mut terminal = ratatui::init();
+    let mut terminal = init_terminal()?;
     let mut state = AppState::new(path.to_path_buf());
     let result: anyhow::Result<()> = async {
         terminal.draw(|f| render(&state, f))?;
         while let Some(msg) = rx.recv().await {
             match msg {
+                Msg::Quit => break,
                 Msg::Key(code, mods) => {
                     if !state.key(code, mods) {
                         break;
@@ -520,6 +555,7 @@ pub async fn run(path: &Path) -> anyhow::Result<()> {
             // Coalesce bursts (e.g. the replayed buffer) into one redraw.
             while let Ok(msg) = rx.try_recv() {
                 match msg {
+                    Msg::Quit => return Ok(()),
                     Msg::Key(code, mods) => {
                         if !state.key(code, mods) {
                             return Ok(());
@@ -694,6 +730,55 @@ mod tests {
         s.refused = Some("directory is not private".into());
         let out = screen(&s, 100, 12);
         assert!(out.contains("directory is not private"), "{out}");
+    }
+
+    #[test]
+    fn paused_selection_survives_trimming_with_hidden_imap_lines() {
+        let mut s = AppState::new("/s".into());
+        // 10 tool entries, each followed by 9 hidden IMAP lines.
+        for i in 0..10 {
+            s.apply(Event::Log {
+                ts: String::new(),
+                level: "info".into(),
+                msg: format!("m{i}"),
+            });
+            for _ in 0..9 {
+                s.apply(Event::Imap {
+                    ts: String::new(),
+                    line: "A NOOP".into(),
+                });
+            }
+        }
+        // Select the visible entry "m5" (index 5 of 10 visible).
+        s.selected = Some(5);
+        // Push enough IMAP lines to trim exactly the first 20 entries (m0, m1 + their IMAP lines).
+        let extra = MAX_ENTRIES - s.entries.len() + 20;
+        for _ in 0..extra {
+            s.apply(Event::Imap {
+                ts: String::new(),
+                line: "A NOOP".into(),
+            });
+        }
+        match s.selected_entry() {
+            Some(Entry::Log { msg, .. }) => assert_eq!(msg, "m5"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn centered_popup_fits_huge_terminals() {
+        let r = centered(Rect::new(0, 0, 3000, 2000), 80, 60);
+        assert_eq!((r.width, r.height), (2400, 1200));
+        assert_eq!((r.x, r.y), (300, 400));
+    }
+
+    #[test]
+    fn terminal_init_without_tty_is_an_error_not_a_panic() {
+        use std::io::IsTerminal;
+        if std::io::stdout().is_terminal() {
+            return; // would take over the developer's terminal
+        }
+        assert!(init_terminal().is_err());
     }
 
     #[test]

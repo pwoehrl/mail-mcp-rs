@@ -17,9 +17,35 @@ pub struct LineAssembler {
     buf: Vec<u8>,
     skip: usize,
     last_literal: usize,
+    /// A `{n}` literal was announced and the server's `+` has not arrived yet.
+    awaiting_continuation: bool,
 }
 
 impl LineAssembler {
+    /// Feeds bytes received from the server. While a synchronizing literal
+    /// waits for the server's `+`, a tagged response instead means the server
+    /// refused the command and the literal will never be sent.
+    pub fn on_read(&mut self, data: &[u8]) -> Vec<String> {
+        if !self.awaiting_continuation {
+            return Vec::new();
+        }
+        for line in data.split(|&b| b == b'\n') {
+            match line.first() {
+                Some(b'+') => {
+                    self.awaiting_continuation = false;
+                    return Vec::new();
+                }
+                Some(b'*') | None | Some(b'\r') => continue,
+                Some(_) => {
+                    self.awaiting_continuation = false;
+                    self.skip = 0;
+                    return vec!["[literal refused by server]".into()];
+                }
+            }
+        }
+        Vec::new()
+    }
+
     /// Feeds sent bytes; returns completed, sanitized lines.
     pub fn push(&mut self, mut data: &[u8]) -> Vec<String> {
         let mut out = Vec::new();
@@ -27,6 +53,7 @@ impl LineAssembler {
             if self.skip > 0 {
                 let n = self.skip.min(data.len());
                 self.skip -= n;
+                self.awaiting_continuation = false;
                 data = &data[n..];
                 if self.skip == 0 {
                     out.push(format!("[{} bytes literal]", self.last_literal));
@@ -42,6 +69,7 @@ impl LineAssembler {
                         .trim_end_matches('\r')
                         .to_string();
                     let literal = literal_size(&line);
+                    let non_sync = line.ends_with("+}");
                     if !line.is_empty() {
                         out.push(sanitize(line));
                     }
@@ -50,6 +78,7 @@ impl LineAssembler {
                         Some(n) => {
                             self.skip = n;
                             self.last_literal = n;
+                            self.awaiting_continuation = !non_sync;
                         }
                         None => {}
                     }
@@ -113,7 +142,19 @@ impl<S: AsyncRead + Unpin> AsyncRead for Tap<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        let this = &mut *self;
+        let before = buf.filled().len();
+        let res = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            // Only used to notice a refused literal; nothing read is published.
+            for line in this.lines.on_read(&buf.filled()[before..]) {
+                this.hub.publish(Event::Imap {
+                    ts: super::now(),
+                    line,
+                });
+            }
+        }
+        res
     }
 }
 
@@ -173,6 +214,37 @@ mod tests {
         assert_eq!(out, ["A3 APPEND \"Drafts\" (\\Draft) {11}"]);
         let out = a.push(b" World\r\nA4 NOOP\r\n");
         assert_eq!(out, ["[11 bytes literal]", "A4 NOOP"]);
+    }
+
+    #[test]
+    fn refused_append_does_not_swallow_next_command() {
+        let mut a = LineAssembler::default();
+        a.push(b"A3 APPEND \"Nope\" (\\Draft) {11}\r\n");
+        assert_eq!(
+            a.on_read(b"A3 NO [TRYCREATE] no such mailbox\r\n"),
+            ["[literal refused by server]"]
+        );
+        assert_eq!(a.push(b"A4 NOOP\r\n"), ["A4 NOOP"]);
+    }
+
+    #[test]
+    fn continuation_keeps_literal_hidden() {
+        let mut a = LineAssembler::default();
+        a.push(b"A3 APPEND \"Drafts\" {5}\r\n");
+        assert!(a.on_read(b"+ go ahead\r\n").is_empty());
+        assert_eq!(
+            a.push(b"Hello\r\nA4 NOOP\r\n"),
+            ["[5 bytes literal]", "A4 NOOP"]
+        );
+    }
+
+    #[test]
+    fn untagged_data_while_waiting_is_ignored() {
+        let mut a = LineAssembler::default();
+        a.push(b"A3 APPEND \"Drafts\" {5}\r\n");
+        assert!(a.on_read(b"* 3 EXISTS\r\n").is_empty());
+        assert!(a.on_read(b"+ ok\r\n").is_empty());
+        assert_eq!(a.push(b"Hello\r\n"), ["[5 bytes literal]"]);
     }
 
     #[test]
