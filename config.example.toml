@@ -1,0 +1,18 @@
+# mail-mcp-rs – Beispielkonfiguration
+# Ablage: ~/.config/mail-mcp-rs/config.toml  (oder --config <pfad>)
+# Das Passwort NICHT hier eintragen, sondern per Umgebungsvariable MAIL_MCP_PASSWORD
+# (das Bridge-Passwort aus der Bridge-App, nicht dein Proton-Passwort).
+
+username = "du@proton.me"
+
+# Standardwerte der Proton Mail Bridge:
+# host = "127.0.0.1"
+# port = 1143
+# tls  = "starttls"      # oder "tls", wenn die Bridge auf SSL umgestellt ist
+
+# Vertrauen in das selbstsignierte Bridge-Zertifikat – eine der beiden Optionen:
+cert_path = "/home/du/.config/mail-mcp-rs/bridge.pem"   # empfohlen: exaktes Zertifikat wird gepinnt
+# accept_invalid_certs = true                           # nur für host = localhost erlaubt
+
+# snippet_chars = 200    # Länge des Vorschautexts in Suchergebnissen (0 = aus)
+# max_results   = 50     # Obergrenze für Suchergebnisse pro Aufruf

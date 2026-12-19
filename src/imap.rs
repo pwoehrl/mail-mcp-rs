@@ -226,7 +226,7 @@ impl Mail {
         self.with_conn(async |c| {
             c.session.examine(&enc).await.with_context(|| format!("cannot open mailbox {mailbox:?}"))?;
             let mut uids: Vec<u32> = c.session.uid_search(&q).await?.into_iter().collect();
-            uids.sort_unstable_by(|a, b| b.cmp(a));
+            uids.sort_unstable_by_key(|u| std::cmp::Reverse(*u));
             let total_matches = uids.len();
             uids.truncate(limit);
             let mut messages = if uids.is_empty() {
@@ -235,7 +235,7 @@ impl Mail {
                 let set = bridge::uid_set(&uids)?;
                 Self::fetch_summaries(&mut c.session, mailbox, &set, SUMMARY_FETCH, snippet_chars).await?
             };
-            messages.sort_by(|a, b| b.uid.cmp(&a.uid));
+            messages.sort_by_key(|m| std::cmp::Reverse(m.uid));
             Ok(SearchResult { mailbox: mailbox.to_string(), total_matches, messages })
         })
         .await
