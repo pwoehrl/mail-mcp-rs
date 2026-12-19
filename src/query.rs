@@ -101,7 +101,7 @@ pub fn to_imap_search(c: &SearchCriteria) -> anyhow::Result<String> {
 
 /// IMAP quoted string. CR, LF and NUL cannot appear in a quoted string,
 /// so they are rejected instead of being smuggled into the command.
-fn quote(v: &str) -> anyhow::Result<String> {
+pub(crate) fn quote(v: &str) -> anyhow::Result<String> {
     if v.chars().any(|ch| matches!(ch, '\r' | '\n' | '\0')) {
         bail!("search text must not contain line breaks");
     }

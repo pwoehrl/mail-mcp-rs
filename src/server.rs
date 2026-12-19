@@ -23,7 +23,8 @@ Organizes a Proton Mail mailbox through Proton Mail Bridge (IMAP).
 Folders are 'Folders/<name>'; system folders are INBOX, Archive, Sent, Drafts, Spam, Trash, Starred, All Mail. \
 A message lives in exactly one folder.
 - Message UIDs belong to one mailbox. Always pass the mailbox the UIDs came from. \
-To remove a label, use UIDs from search_messages with mailbox 'Labels/<name>'. \
+To remove a label, use UIDs from search_messages with mailbox 'Labels/<name>', or pass \
+`source_mailbox` with UIDs from another mailbox (they are matched by Message-ID). \
 Pass the search result's `uidvalidity` along with UIDs; the server refuses stale UIDs.
 - Use dry_run=true first for bulk changes and show the user what would change.
 - Sending is not possible. create_draft saves a draft the user reviews and sends in Proton Mail.
@@ -85,8 +86,12 @@ pub struct AddLabelParams {
 pub struct RemoveLabelParams {
     /// Label name, e.g. "Rechnungen".
     pub label: String,
-    /// UIDs within the label's mailbox ('Labels/<name>'), not INBOX UIDs.
+    /// UIDs within the label's mailbox ('Labels/<name>'), or within `source_mailbox` if given.
     pub uids: Vec<u32>,
+    /// Mailbox the UIDs came from, if not the label mailbox (e.g. "INBOX"). The messages are then
+    /// found in the label mailbox by Message-ID; the call fails if one is not found exactly once.
+    #[serde(default)]
+    pub source_mailbox: Option<String>,
     /// `uidvalidity` from the search that produced the UIDs; the call is refused if the mailbox was renumbered since.
     #[serde(default)]
     pub uidvalidity: Option<u32>,
@@ -365,7 +370,7 @@ impl MailServer {
     }
 
     #[tool(
-        description = "Remove a Proton label from messages. Only the label is removed; the messages are not deleted. UIDs must come from the label's mailbox 'Labels/<name>'.",
+        description = "Remove a Proton label from messages. Only the label is removed; the messages are not deleted. UIDs come from the label's mailbox 'Labels/<name>', or from `source_mailbox`.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -377,12 +382,21 @@ impl MailServer {
         Parameters(p): Parameters<RemoveLabelParams>,
     ) -> Result<String, String> {
         let label = p.label.trim_start_matches(bridge::LABEL_PREFIX).to_string();
-        let summary = uids_desc(&format!("Labels/{label}"), &p.uids);
+        let summary = match &p.source_mailbox {
+            Some(src) => format!("{} − Labels/{label}", uids_desc(src, &p.uids)),
+            None => uids_desc(&format!("Labels/{label}"), &p.uids),
+        };
         self.track("remove_label", summary, p.dry_run, async {
             let label_box = bridge::label_mailbox(&p.label).map_err(err)?;
             let msgs = self
                 .mail
-                .remove_from_label(&label_box, &p.uids, p.uidvalidity, p.dry_run)
+                .remove_from_label(
+                    &label_box,
+                    &p.uids,
+                    p.uidvalidity,
+                    p.source_mailbox.as_deref(),
+                    p.dry_run,
+                )
                 .await
                 .map_err(err)?;
             report(format!("remove label {label_box}"), p.dry_run, msgs)
@@ -611,6 +625,17 @@ mod tests {
                 "trash_messages",
             ]
         );
+    }
+
+    #[test]
+    fn remove_label_accepts_source_mailbox() {
+        let p: RemoveLabelParams =
+            serde_json::from_str(r#"{"label":"Rechnungen","uids":[5],"source_mailbox":"INBOX"}"#)
+                .unwrap();
+        assert_eq!(p.source_mailbox.as_deref(), Some("INBOX"));
+        let p: RemoveLabelParams =
+            serde_json::from_str(r#"{"label":"Rechnungen","uids":[5]}"#).unwrap();
+        assert_eq!(p.source_mailbox, None);
     }
 
     #[tokio::test]

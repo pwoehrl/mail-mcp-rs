@@ -247,7 +247,9 @@ haben). Die Bridge bildet beides als IMAP-Ordner ab:
 - **Label setzen** heißt technisch: Mail nach `Labels/Rechnungen` *kopieren*.
 - **Label entfernen** heißt: die Mail *in* `Labels/Rechnungen` löschen. Das entfernt nur das
   Label, die Mail selbst bleibt. Der Server löscht dafür gezielt nur die genannten Mails und
-  nur in `Labels/…`-Ordnern.
+  nur in `Labels/…`-Ordnern. Stammen die Nummern aus einem anderen Ordner (z. B. aus einer
+  Suche in `INBOX`), gibt Claude diesen als `source_mailbox` an. Der Server sucht die Mails dann
+  über ihre Message-ID im Label-Ordner und bricht ab, wenn eine nicht genau einmal gefunden wird.
 - **Verschieben** ändert den Ordner der Mail.
 
 ### Warum es Nummern gibt (UIDs) und warum das sicher ist
@@ -356,6 +358,8 @@ Fehlermeldungen erscheinen bei Claude als Ergebnis des Tool-Aufrufs und im Monit
 | `UIDs not found in "…"` | Die Mails gibt es dort nicht (mehr), etwa schon verschoben. Claude soll neu suchen. |
 | `mailbox … was renumbered by the Bridge … search again` | Die Bridge hat neu synchronisiert. Neu suchen lassen. |
 | `cannot open mailbox …` / Fehler beim Label setzen | Ordner oder Label existiert nicht. Erst `create_label` bzw. `create_folder`. |
+| `… does not carry this label` / `matches several messages` | `remove_label` mit `source_mailbox`: Die Mail hat das Label nicht, oder die Message-ID ist mehrdeutig. Dann UIDs direkt aus `Labels/<label>` verwenden. |
+| `invalid e-mail address(es): …` | Eine Empfängeradresse ist kein `name@domain.tld`. Eine Adresse pro Eintrag, nicht mehrere durch Komma getrennt. |
 | `… is not a valid target` | Ziel nicht erlaubt. `INBOX`, `Archive`, `Spam`, `Trash` oder eigenen Ordner nutzen. |
 | `the server does not support IMAP MOVE` / `UIDPLUS` | Die Gegenstelle kann das nicht. Bei der Bridge nicht erwartet, bitte melden. |
 | `IMAP operation timed out … check before retrying` | Bridge hing, etwa während einer Synchronisation. Prüfen, ob die Aktion durchging, dann erneut. |
@@ -392,14 +396,14 @@ gegen eine echte Bridge. Prüfe sie einmal mit einer Test-Mail und Probeläufen:
 | `search_messages` | `mailbox`, `from`, `to`, `subject`, `text`, `since`, `before` (JJJJ-MM-TT), `unread`, `flagged`, `limit` | Neueste zuerst; liefert `uidvalidity` |
 | `get_message` | `mailbox`, `uid` | Volltext (HTML wird zu Text), Anhänge als Liste |
 | `add_label` | `mailbox`, `uids`, `label` | Label hinzufügen |
-| `remove_label` | `label`, `uids` (aus `Labels/<label>`) | Label entfernen, Mail bleibt |
+| `remove_label` | `label`, `uids` (aus `Labels/<label>`), optional `source_mailbox` (Ordner, aus dem die `uids` stammen) | Label entfernen, Mail bleibt |
 | `move_messages` | `mailbox`, `uids`, `target` | Nach `INBOX`/`Archive`/`Spam`/`Trash`/eigenen Ordner |
 | `archive_messages` | `mailbox`, `uids` | Nach `Archive` |
 | `trash_messages` | `mailbox`, `uids` | Nach `Trash` (wiederherstellbar) |
 | `set_flags` | `mailbox`, `uids`, `read`, `starred` | Gelesen/ungelesen, Stern |
 | `create_label` | `name` | Neues Label |
 | `create_folder` | `name` | Neuer Ordner unter `Folders/` |
-| `create_draft` | `to`, `cc`, `subject`, `body`, `reply_to` (`mailbox`, `uid`) | Entwurf in `Drafts`, optional als Antwort |
+| `create_draft` | `to`, `cc` (`name@domain.tld` oder `Name <name@domain.tld>`), `subject`, `body`, `reply_to` (`mailbox`, `uid`) | Entwurf in `Drafts`, optional als Antwort |
 
 Alle verändernden Tools außer `create_*` haben zusätzlich `dry_run` (nur anzeigen, was passieren
 würde) und `uidvalidity` (Schutz vor veralteten Nummern).

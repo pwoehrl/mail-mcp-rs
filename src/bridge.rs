@@ -35,6 +35,15 @@ fn system_name(name: &str) -> Option<&'static str> {
         .find(|s| s.eq_ignore_ascii_case(name))
 }
 
+/// Whether two names denote the same mailbox: system folders compare
+/// case-insensitively ("inbox" = "INBOX"), everything else exactly.
+pub fn same_mailbox(a: &str, b: &str) -> bool {
+    match (system_name(a), system_name(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
 pub fn classify(name: &str) -> MailboxKind {
     if name.starts_with(LABEL_PREFIX) {
         MailboxKind::Label
@@ -179,6 +188,15 @@ mod tests {
         assert_eq!(decode_mailbox("Labels/B&APw-cher"), "Labels/Bücher");
         assert_eq!(encode_mailbox("All Mail"), "All Mail");
         assert_eq!(decode_mailbox(&encode_mailbox("A & B")), "A & B");
+    }
+
+    #[test]
+    fn same_mailbox_ignores_case_only_for_system_folders() {
+        assert!(same_mailbox("inbox", "INBOX"));
+        assert!(same_mailbox("archive", "Archive"));
+        assert!(!same_mailbox("INBOX", "Archive"));
+        assert!(same_mailbox("Folders/A", "Folders/A"));
+        assert!(!same_mailbox("Folders/a", "Folders/A"));
     }
 
     #[test]
