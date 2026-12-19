@@ -66,7 +66,12 @@ pub fn label_mailbox(label: &str) -> anyhow::Result<String> {
 pub fn folder_mailbox(folder: &str) -> anyhow::Result<String> {
     check_name(folder)?;
     if let Some(sys) = system_name(folder) {
-        return Ok(sys.to_string());
+        // Sent and Drafts are filled by Proton itself; Starred and All Mail
+        // are virtual views. Moving into them has no clear meaning.
+        if [INBOX, ARCHIVE, "Spam", TRASH].contains(&sys) {
+            return Ok(sys.to_string());
+        }
+        bail!("{sys:?} is not a valid target; use INBOX, Archive, Spam, Trash or a custom folder");
     }
     if folder.starts_with(LABEL_PREFIX) {
         bail!("{folder:?} is a label, not a folder; use add_label/remove_label");
@@ -145,6 +150,15 @@ mod tests {
         assert_eq!(folder_mailbox("Folders/Projekte").unwrap(), "Folders/Projekte");
         assert!(folder_mailbox("Labels/X").is_err());
         assert!(folder_mailbox("").is_err());
+        assert_eq!(folder_mailbox("spam").unwrap(), "Spam");
+        assert_eq!(folder_mailbox("Trash").unwrap(), "Trash");
+    }
+
+    #[test]
+    fn virtual_or_special_folders_are_not_move_targets() {
+        for f in ["All Mail", "Starred", "Sent", "Drafts", "all mail"] {
+            assert!(folder_mailbox(f).is_err(), "{f}");
+        }
     }
 
     #[test]

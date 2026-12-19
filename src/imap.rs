@@ -34,6 +34,9 @@ pub struct MailboxInfo {
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchResult {
     pub mailbox: String,
+    /// Pass this back with UIDs to mutating tools; it changes when the
+    /// Bridge renumbers the mailbox.
+    pub uidvalidity: Option<u32>,
     /// Number of messages matching, before `limit`.
     pub total_matches: usize,
     pub messages: Vec<MessageSummary>,
@@ -140,18 +143,34 @@ impl Mail {
         &self,
         f: impl AsyncFnOnce(&mut Conn) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        use tokio::time::timeout;
+        let short = std::time::Duration::from_secs(self.cfg.timeout_secs);
+        let long = short * 4;
         let mut guard = self.conn.lock().await;
-        if let Some(c) = guard.as_mut()
-            && c.session.noop().await.is_err()
-        {
-            tracing::warn!("IMAP connection lost, reconnecting");
-            *guard = None;
+        if let Some(c) = guard.as_mut() {
+            let alive = matches!(timeout(short, c.session.noop()).await, Ok(Ok(())));
+            if !alive {
+                tracing::warn!("IMAP connection lost, reconnecting");
+                *guard = None;
+            }
         }
         if guard.is_none() {
-            *guard = Some(self.connect().await?);
+            let conn = timeout(short, self.connect())
+                .await
+                .map_err(|_| anyhow!("connecting to the Bridge timed out after {}s", short.as_secs()))??;
+            *guard = Some(conn);
         }
         let conn = guard.as_mut().expect("connection present");
-        let result = f(conn).await;
+        let result = match timeout(long, f(conn)).await {
+            Ok(r) => r,
+            Err(_) => {
+                *guard = None;
+                bail!(
+                    "IMAP operation timed out after {}s; a change may or may not have been applied – check before retrying",
+                    long.as_secs()
+                );
+            }
+        };
         while conn.session.unsolicited_responses.try_recv().is_ok() {}
         if let Err(e) = &result
             && is_connection_error(e)
@@ -224,7 +243,7 @@ impl Mail {
         let snippet_chars = self.cfg.snippet_chars;
         let enc = bridge::encode_mailbox(mailbox);
         self.with_conn(async |c| {
-            c.session.examine(&enc).await.with_context(|| format!("cannot open mailbox {mailbox:?}"))?;
+            let mb = c.session.examine(&enc).await.with_context(|| format!("cannot open mailbox {mailbox:?}"))?;
             let mut uids: Vec<u32> = c.session.uid_search(&q).await?.into_iter().collect();
             uids.sort_unstable_by_key(|u| std::cmp::Reverse(*u));
             let total_matches = uids.len();
@@ -236,7 +255,7 @@ impl Mail {
                 Self::fetch_summaries(&mut c.session, mailbox, &set, SUMMARY_FETCH, snippet_chars).await?
             };
             messages.sort_by_key(|m| std::cmp::Reverse(m.uid));
-            Ok(SearchResult { mailbox: mailbox.to_string(), total_matches, messages })
+            Ok(SearchResult { mailbox: mailbox.to_string(), uidvalidity: mb.uid_validity, total_matches, messages })
         })
         .await
     }
@@ -280,13 +299,23 @@ impl Mail {
         &self,
         mailbox: &str,
         uids: &[u32],
+        uidvalidity: Option<u32>,
         dry_run: bool,
         op: impl AsyncFnOnce(&mut Conn, String) -> anyhow::Result<()>,
     ) -> anyhow::Result<Vec<MessageSummary>> {
         let set = bridge::uid_set(uids)?;
         let enc = bridge::encode_mailbox(mailbox);
         self.with_conn(async |c| {
-            c.session.select(&enc).await.with_context(|| format!("cannot open mailbox {mailbox:?}"))?;
+            let mb = c.session.select(&enc).await.with_context(|| format!("cannot open mailbox {mailbox:?}"))?;
+            if let Some(expected) = uidvalidity
+                && mb.uid_validity != Some(expected)
+            {
+                bail!(
+                    "mailbox {mailbox:?} was renumbered by the Bridge (UIDVALIDITY {expected} → {:?}); \
+                     the UIDs are stale – search again",
+                    mb.uid_validity
+                );
+            }
             let affected = Self::affected(&mut c.session, mailbox, uids).await?;
             if !dry_run {
                 op(c, set).await?;
@@ -296,21 +325,21 @@ impl Mail {
         .await
     }
 
-    pub async fn copy(&self, mailbox: &str, uids: &[u32], target: &str, dry_run: bool) -> anyhow::Result<Vec<MessageSummary>> {
+    pub async fn copy(&self, mailbox: &str, uids: &[u32], target: &str, uidvalidity: Option<u32>, dry_run: bool) -> anyhow::Result<Vec<MessageSummary>> {
         let target = bridge::encode_mailbox(target);
-        self.mutate(mailbox, uids, dry_run, async |c, set| {
+        self.mutate(mailbox, uids, uidvalidity, dry_run, async |c, set| {
             c.session.uid_copy(&set, &target).await?;
             Ok(())
         })
         .await
     }
 
-    pub async fn move_to(&self, mailbox: &str, uids: &[u32], target: &str, dry_run: bool) -> anyhow::Result<Vec<MessageSummary>> {
+    pub async fn move_to(&self, mailbox: &str, uids: &[u32], target: &str, uidvalidity: Option<u32>, dry_run: bool) -> anyhow::Result<Vec<MessageSummary>> {
         if mailbox == target {
             bail!("source and target mailbox are both {mailbox:?}");
         }
         let target = bridge::encode_mailbox(target);
-        self.mutate(mailbox, uids, dry_run, async |c, set| {
+        self.mutate(mailbox, uids, uidvalidity, dry_run, async |c, set| {
             if c.has_move {
                 c.session.uid_mv(&set, &target).await?;
                 Ok(())
@@ -323,11 +352,11 @@ impl Mail {
 
     /// Removes a Proton label: in a `Labels/…` mailbox, deleting a message
     /// only removes that label (the message itself stays).
-    pub async fn remove_from_label(&self, label_mailbox: &str, uids: &[u32], dry_run: bool) -> anyhow::Result<Vec<MessageSummary>> {
+    pub async fn remove_from_label(&self, label_mailbox: &str, uids: &[u32], uidvalidity: Option<u32>, dry_run: bool) -> anyhow::Result<Vec<MessageSummary>> {
         if bridge::classify(label_mailbox) != MailboxKind::Label {
             bail!("{label_mailbox:?} is not a label mailbox");
         }
-        self.mutate(label_mailbox, uids, dry_run, async |c, set| {
+        self.mutate(label_mailbox, uids, uidvalidity, dry_run, async |c, set| {
             if !c.has_uidplus {
                 bail!("the server does not support UIDPLUS; refusing a plain EXPUNGE");
             }
@@ -344,9 +373,10 @@ impl Mail {
         uids: &[u32],
         add: &[&str],
         remove: &[&str],
+        uidvalidity: Option<u32>,
         dry_run: bool,
     ) -> anyhow::Result<Vec<MessageSummary>> {
-        self.mutate(mailbox, uids, dry_run, async |c, set| {
+        self.mutate(mailbox, uids, uidvalidity, dry_run, async |c, set| {
             if !add.is_empty() {
                 c.session.uid_store(&set, format!("+FLAGS.SILENT ({})", add.join(" "))).await?.try_collect::<Vec<_>>().await?;
             }
@@ -412,9 +442,20 @@ mod tests {
         log: Arc<StdMutex<Vec<String>>>,
     }
 
-    /// `drop_first_after`: close the first connection after this many
-    /// post-login commands (simulates a Bridge restart).
+    #[derive(Clone, Copy, Default)]
+    struct Opts {
+        /// Close the first connection after this many post-login commands
+        /// (simulates a Bridge restart).
+        drop_first_after: Option<usize>,
+        /// First connection stops answering once a command starts with this.
+        hang_first_on: Option<&'static str>,
+    }
+
     async fn fake_server(drop_first_after: Option<usize>) -> Fake {
+        fake_server_with(Opts { drop_first_after, ..Default::default() }).await
+    }
+
+    async fn fake_server_with(opts: Opts) -> Fake {
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap().self_signed(&key).unwrap();
         let cert_pem = cert.pem();
@@ -439,11 +480,11 @@ mod tests {
             loop {
                 let Ok((tcp, _)) = listener.accept().await else { return };
                 conn_no += 1;
-                let limit = if conn_no == 1 { drop_first_after } else { None };
+                let first = if conn_no == 1 { opts } else { Opts::default() };
                 let acceptor = acceptor.clone();
                 let log = log2.clone();
                 tokio::spawn(async move {
-                    let _ = serve(tcp, acceptor, log, limit).await;
+                    let _ = serve(tcp, acceptor, log, first).await;
                 });
             }
         });
@@ -454,8 +495,9 @@ mod tests {
         tcp: TcpStream,
         acceptor: TlsAcceptor,
         log: Arc<StdMutex<Vec<String>>>,
-        limit: Option<usize>,
+        opts: Opts,
     ) -> std::io::Result<()> {
+        let limit = opts.drop_first_after;
         let mut plain = BufReader::new(tcp);
         plain.get_mut().write_all(b"* OK fake bridge ready\r\n").await?;
         let mut line = String::new();
@@ -476,6 +518,9 @@ mod tests {
             let (tag, cmd) = (tag.to_string(), cmd.to_string());
             let upper = cmd.to_ascii_uppercase();
             log.lock().unwrap().push(cmd.clone());
+            if opts.hang_first_on.is_some_and(|h| upper.starts_with(h)) {
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            }
             if !upper.starts_with("LOGIN") && !upper.starts_with("CAPABILITY") {
                 after_login += 1;
                 if limit.is_some_and(|l| after_login > l) {
@@ -523,7 +568,7 @@ mod tests {
         let path = dir.0.join("bridge.pem");
         std::fs::write(&path, pem).unwrap();
         let cfg = Config::from_toml_str(&format!(
-            "username = \"me@proton.me\"\nport = {}\ncert_path = {:?}",
+            "username = \"me@proton.me\"\nport = {}\ncert_path = {:?}\ntimeout_secs = 1",
             fake.port,
             path.to_str().unwrap()
         ))
@@ -578,7 +623,7 @@ mod tests {
     async fn remove_label_uses_uid_expunge_only() {
         let fake = fake_server(None).await;
         let (mail, _d) = mail_for(&fake, &fake.cert_pem);
-        let affected = mail.remove_from_label("Labels/Bücher", &[5], false).await.unwrap();
+        let affected = mail.remove_from_label("Labels/Bücher", &[5], None, false).await.unwrap();
         assert_eq!(affected[0].subject, "Hi");
         let log = fake.log.lock().unwrap().clone();
         assert!(log.iter().any(|c| c.starts_with("SELECT \"Labels/B&APw-cher\"")), "{log:?}");
@@ -590,7 +635,7 @@ mod tests {
     async fn dry_run_does_not_mutate() {
         let fake = fake_server(None).await;
         let (mail, _d) = mail_for(&fake, &fake.cert_pem);
-        mail.move_to("INBOX", &[5], "Archive", true).await.unwrap();
+        mail.move_to("INBOX", &[5], "Archive", None, true).await.unwrap();
         let log = fake.log.lock().unwrap().clone();
         assert!(!log.iter().any(|c| c.starts_with("UID MOVE")), "{log:?}");
     }
@@ -599,7 +644,7 @@ mod tests {
     async fn missing_uid_is_reported() {
         let fake = fake_server(None).await;
         let (mail, _d) = mail_for(&fake, &fake.cert_pem);
-        let err = mail.move_to("INBOX", &[5, 6], "Archive", false).await.unwrap_err().to_string();
+        let err = mail.move_to("INBOX", &[5, 6], "Archive", None, false).await.unwrap_err().to_string();
         assert!(err.contains("[6]"), "{err}");
         let log = fake.log.lock().unwrap().clone();
         assert!(!log.iter().any(|c| c.starts_with("UID MOVE")), "{log:?}");
@@ -623,5 +668,40 @@ mod tests {
         assert_eq!(again.len(), 2);
         let logins = fake.log.lock().unwrap().iter().filter(|c| c.starts_with("LOGIN")).count();
         assert_eq!(logins, 2);
+    }
+
+    #[tokio::test]
+    async fn search_reports_uidvalidity() {
+        let fake = fake_server(None).await;
+        let (mail, _d) = mail_for(&fake, &fake.cert_pem);
+        let r = mail.search("INBOX", &SearchCriteria::default(), 10).await.unwrap();
+        assert_eq!(r.uidvalidity, Some(1));
+    }
+
+    #[tokio::test]
+    async fn stale_uidvalidity_refuses_mutation() {
+        let fake = fake_server(None).await;
+        let (mail, _d) = mail_for(&fake, &fake.cert_pem);
+        let err = mail.move_to("INBOX", &[5], "Archive", Some(2), false).await.unwrap_err().to_string();
+        assert!(err.contains("search again"), "{err}");
+        let log = fake.log.lock().unwrap().clone();
+        assert!(!log.iter().any(|c| c.starts_with("UID MOVE")), "{log:?}");
+        // matching value goes through
+        mail.move_to("INBOX", &[5], "Archive", Some(1), false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hung_bridge_times_out_and_next_call_reconnects() {
+        let fake = fake_server_with(Opts { hang_first_on: Some("LIST"), ..Default::default() }).await;
+        let (mail, _d) = mail_for(&fake, &fake.cert_pem);
+        let started = std::time::Instant::now();
+        let err = format!("{:#}", mail.list_mailboxes().await.unwrap_err());
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let boxes = tokio::time::timeout(std::time::Duration::from_secs(10), mail.list_mailboxes())
+            .await
+            .expect("lock released")
+            .unwrap();
+        assert_eq!(boxes.len(), 2);
     }
 }

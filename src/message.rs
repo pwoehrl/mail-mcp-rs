@@ -161,6 +161,24 @@ fn header_ids(v: &HeaderValue<'_>) -> Vec<String> {
     }
 }
 
+/// Message-ID on the sender's domain, so the draft does not carry the local
+/// hostname (mail-builder's default) once the user sends it.
+fn new_message_id(from: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let domain = from
+        .rsplit_once('@')
+        .map(|(_, d)| d.trim_end_matches('>').trim())
+        .filter(|d| !d.is_empty())
+        .unwrap_or("mail-mcp-rs.invalid");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{nanos:x}.{:x}.{n}@{domain}", std::process::id())
+}
+
 /// RFC 5322 bytes for a draft. With `reply_to`, threads it as a reply.
 pub fn build_draft(from: &str, req: &DraftRequest, reply_to: Option<&[u8]>) -> anyhow::Result<Vec<u8>> {
     let mut to: Vec<String> = req.to.clone();
@@ -197,6 +215,7 @@ pub fn build_draft(from: &str, req: &DraftRequest, reply_to: Option<&[u8]>) -> a
     }
 
     let mut b = MessageBuilder::new()
+        .message_id(new_message_id(from))
         .from(from.to_string())
         .to(to)
         .subject(subject)
@@ -285,6 +304,14 @@ JVBERi0xLjQK\r\n\
         let text = String::from_utf8(build_draft("me@proton.me", &req, Some(PLAIN)).unwrap()).unwrap();
         assert!(text.contains("Subject: Re: Hallo\r\n"), "{text}");
         assert!(!text.contains("Re: Re:"));
+    }
+
+    #[test]
+    fn draft_message_id_uses_sender_domain_not_hostname() {
+        let req = DraftRequest { to: vec!["a@b.c".into()], body: "x".into(), ..Default::default() };
+        let text = String::from_utf8(build_draft("me@proton.me", &req, None).unwrap()).unwrap();
+        let line = text.lines().find(|l| l.to_ascii_lowercase().starts_with("message-id:")).expect("Message-ID");
+        assert!(line.ends_with("@proton.me>"), "{line}");
     }
 
     #[test]

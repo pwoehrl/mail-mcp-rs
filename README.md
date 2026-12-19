@@ -22,6 +22,9 @@ abschickst) und endgültiges Löschen (nur Papierkorb).
 | `create_draft` | Entwurf in `Drafts` (optional als Antwort im Thread) |
 
 Alle verändernden Tools haben `dry_run` und melden die betroffenen Mails (UID, Absender, Betreff).
+Suchergebnisse enthalten `uidvalidity`; wird der Wert mitgegeben, verweigert der Server die
+Aktion, falls die Bridge den Ordner inzwischen neu nummeriert hat (sonst träfe sie andere Mails).
+Als Verschiebeziel sind nur `INBOX`, `Archive`, `Spam`, `Trash` und eigene Ordner erlaubt.
 Lesende Tools setzen Mails **nicht** auf gelesen.
 
 ### Wie die Bridge Labels abbildet
@@ -91,6 +94,7 @@ werden (am besten mit `dry_run` und einer Test-Mail):
 - [ ] `UID EXPUNGE` in `Labels/X` entfernt nur das Label
 - [ ] Suche mit Umlauten (`CHARSET UTF-8`)
 - [ ] Verschieben aus einem `Labels/…`-Ordner heraus verhält sich wie erwartet
+- [ ] Ordnernamen mit `&` werden von der Bridge korrekt (UTF-7) kodiert
 
 ## Entwicklung
 

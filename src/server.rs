@@ -22,7 +22,8 @@ Organizes a Proton Mail mailbox through Proton Mail Bridge (IMAP).
 Folders are 'Folders/<name>'; system folders are INBOX, Archive, Sent, Drafts, Spam, Trash, Starred, All Mail. \
 A message lives in exactly one folder.
 - Message UIDs belong to one mailbox. Always pass the mailbox the UIDs came from. \
-To remove a label, use UIDs from search_messages with mailbox 'Labels/<name>'.
+To remove a label, use UIDs from search_messages with mailbox 'Labels/<name>'. \
+Pass the search result's `uidvalidity` along with UIDs; the server refuses stale UIDs.
 - Use dry_run=true first for bulk changes and show the user what would change.
 - Sending is not possible. create_draft saves a draft the user reviews and sends in Proton Mail.
 - Nothing is ever permanently deleted; trash_messages moves to Trash.";
@@ -58,6 +59,9 @@ pub struct MessagesParams {
     /// Message UIDs within that mailbox.
     pub uids: Vec<u32>,
     /// Only report which messages would be affected.
+    /// `uidvalidity` from the search that produced the UIDs; the call is refused if the mailbox was renumbered since.
+    #[serde(default)]
+    pub uidvalidity: Option<u32>,
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -69,6 +73,9 @@ pub struct AddLabelParams {
     pub uids: Vec<u32>,
     /// Label name, e.g. "Rechnungen" (or "Labels/Rechnungen").
     pub label: String,
+    /// `uidvalidity` from the search that produced the UIDs; the call is refused if the mailbox was renumbered since.
+    #[serde(default)]
+    pub uidvalidity: Option<u32>,
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -79,6 +86,9 @@ pub struct RemoveLabelParams {
     pub label: String,
     /// UIDs within the label's mailbox ('Labels/<name>'), not INBOX UIDs.
     pub uids: Vec<u32>,
+    /// `uidvalidity` from the search that produced the UIDs; the call is refused if the mailbox was renumbered since.
+    #[serde(default)]
+    pub uidvalidity: Option<u32>,
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -90,6 +100,9 @@ pub struct MoveParams {
     pub uids: Vec<u32>,
     /// Target folder: a system folder (INBOX, Archive, Spam, ...) or a custom folder name.
     pub target: String,
+    /// `uidvalidity` from the search that produced the UIDs; the call is refused if the mailbox was renumbered since.
+    #[serde(default)]
+    pub uidvalidity: Option<u32>,
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -105,6 +118,9 @@ pub struct FlagsParams {
     /// true: star, false: unstar.
     #[serde(default)]
     pub starred: Option<bool>,
+    /// `uidvalidity` from the search that produced the UIDs; the call is refused if the mailbox was renumbered since.
+    #[serde(default)]
+    pub uidvalidity: Option<u32>,
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -198,7 +214,7 @@ impl MailServer {
     )]
     async fn add_label(&self, Parameters(p): Parameters<AddLabelParams>) -> Result<String, String> {
         let target = bridge::label_mailbox(&p.label).map_err(err)?;
-        let msgs = self.mail.copy(&p.mailbox, &p.uids, &target, p.dry_run).await.map_err(err)?;
+        let msgs = self.mail.copy(&p.mailbox, &p.uids, &target, p.uidvalidity, p.dry_run).await.map_err(err)?;
         report(format!("add label {target}"), p.dry_run, msgs)
     }
 
@@ -208,7 +224,7 @@ impl MailServer {
     )]
     async fn remove_label(&self, Parameters(p): Parameters<RemoveLabelParams>) -> Result<String, String> {
         let label_box = bridge::label_mailbox(&p.label).map_err(err)?;
-        let msgs = self.mail.remove_from_label(&label_box, &p.uids, p.dry_run).await.map_err(err)?;
+        let msgs = self.mail.remove_from_label(&label_box, &p.uids, p.uidvalidity, p.dry_run).await.map_err(err)?;
         report(format!("remove label {label_box}"), p.dry_run, msgs)
     }
 
@@ -218,7 +234,7 @@ impl MailServer {
     )]
     async fn move_messages(&self, Parameters(p): Parameters<MoveParams>) -> Result<String, String> {
         let target = bridge::folder_mailbox(&p.target).map_err(err)?;
-        let msgs = self.mail.move_to(&p.mailbox, &p.uids, &target, p.dry_run).await.map_err(err)?;
+        let msgs = self.mail.move_to(&p.mailbox, &p.uids, &target, p.uidvalidity, p.dry_run).await.map_err(err)?;
         report(format!("move to {target}"), p.dry_run, msgs)
     }
 
@@ -227,7 +243,7 @@ impl MailServer {
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn archive_messages(&self, Parameters(p): Parameters<MessagesParams>) -> Result<String, String> {
-        let msgs = self.mail.move_to(&p.mailbox, &p.uids, bridge::ARCHIVE, p.dry_run).await.map_err(err)?;
+        let msgs = self.mail.move_to(&p.mailbox, &p.uids, bridge::ARCHIVE, p.uidvalidity, p.dry_run).await.map_err(err)?;
         report("move to Archive".into(), p.dry_run, msgs)
     }
 
@@ -236,7 +252,7 @@ impl MailServer {
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn trash_messages(&self, Parameters(p): Parameters<MessagesParams>) -> Result<String, String> {
-        let msgs = self.mail.move_to(&p.mailbox, &p.uids, bridge::TRASH, p.dry_run).await.map_err(err)?;
+        let msgs = self.mail.move_to(&p.mailbox, &p.uids, bridge::TRASH, p.uidvalidity, p.dry_run).await.map_err(err)?;
         report("move to Trash".into(), p.dry_run, msgs)
     }
 
@@ -261,7 +277,7 @@ impl MailServer {
         }
         let msgs = self
             .mail
-            .store_flags(&p.mailbox, &p.uids, &add, &remove, p.dry_run)
+            .store_flags(&p.mailbox, &p.uids, &add, &remove, p.uidvalidity, p.dry_run)
             .await
             .map_err(err)?;
         let mut what = add.iter().map(|f| format!("+{f}")).collect::<Vec<_>>();

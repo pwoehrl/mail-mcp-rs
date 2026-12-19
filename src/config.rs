@@ -31,6 +31,10 @@ pub struct Config {
     pub snippet_chars: usize,
     #[serde(default = "default_max_results")]
     pub max_results: usize,
+    /// Seconds to wait for connect, login and liveness checks; a single
+    /// operation may take four times as long.
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
 }
 
 fn default_host() -> String {
@@ -44,6 +48,9 @@ fn default_snippet_chars() -> usize {
 }
 fn default_max_results() -> usize {
     50
+}
+fn default_timeout_secs() -> u64 {
+    30
 }
 
 pub const PASSWORD_ENV: &str = "MAIL_MCP_PASSWORD";
@@ -65,6 +72,9 @@ impl Config {
                  (127.0.0.1, ::1, localhost); use `cert_path` for host `{}`",
                 self.host
             );
+        }
+        if self.timeout_secs == 0 {
+            bail!("`timeout_secs` must be at least 1");
         }
         if self.max_results == 0 {
             bail!("`max_results` must be at least 1");
