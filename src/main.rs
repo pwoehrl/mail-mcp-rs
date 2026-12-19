@@ -4,6 +4,7 @@ mod bridge;
 mod config;
 mod imap;
 mod message;
+mod monitor;
 mod query;
 mod server;
 mod tls;
