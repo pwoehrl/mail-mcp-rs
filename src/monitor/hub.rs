@@ -59,8 +59,15 @@ pub struct ToolEvent {
 pub enum Event {
     Status(StatusInfo),
     Tool(ToolEvent),
-    Imap { ts: String, line: String },
-    Log { ts: String, level: String, msg: String },
+    Imap {
+        ts: String,
+        line: String,
+    },
+    Log {
+        ts: String,
+        level: String,
+        msg: String,
+    },
 }
 
 pub struct Hub {
@@ -77,7 +84,10 @@ impl Hub {
     pub fn new() -> Arc<Hub> {
         let (tx, _) = broadcast::channel(BUFFER);
         Arc::new(Hub {
-            inner: Mutex::new(Inner { status: StatusInfo::default(), buffer: VecDeque::with_capacity(BUFFER) }),
+            inner: Mutex::new(Inner {
+                status: StatusInfo::default(),
+                buffer: VecDeque::with_capacity(BUFFER),
+            }),
             tx,
         })
     }
@@ -119,7 +129,11 @@ impl Hub {
     }
 
     pub fn log(&self, level: &str, msg: impl Into<String>) {
-        self.publish(Event::Log { ts: super::now(), level: level.into(), msg: msg.into() });
+        self.publish(Event::Log {
+            ts: super::now(),
+            level: level.into(),
+            msg: msg.into(),
+        });
     }
 }
 
@@ -128,7 +142,11 @@ mod tests {
     use super::*;
 
     fn log(i: usize) -> Event {
-        Event::Log { ts: String::new(), level: "info".into(), msg: i.to_string() }
+        Event::Log {
+            ts: String::new(),
+            level: "info".into(),
+            msg: i.to_string(),
+        }
     }
 
     #[test]
@@ -167,13 +185,18 @@ mod tests {
         let (_, mut rx) = hub.subscribe();
         hub.update_status(|s| s.state = ConnState::Connecting);
         hub.publish(log(7));
-        assert!(matches!(rx.recv().await.unwrap(), Event::Status(s) if s.state == ConnState::Connecting));
+        assert!(
+            matches!(rx.recv().await.unwrap(), Event::Status(s) if s.state == ConnState::Connecting)
+        );
         assert_eq!(rx.recv().await.unwrap(), log(7));
     }
 
     #[test]
     fn events_round_trip_as_json() {
-        let e = Event::Imap { ts: "t".into(), line: "A1 NOOP".into() };
+        let e = Event::Imap {
+            ts: "t".into(),
+            line: "A1 NOOP".into(),
+        };
         let j = serde_json::to_string(&e).unwrap();
         assert!(j.contains("\"type\":\"imap\""), "{j}");
         assert_eq!(serde_json::from_str::<Event>(&j).unwrap(), e);

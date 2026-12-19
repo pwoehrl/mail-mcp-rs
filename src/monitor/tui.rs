@@ -22,8 +22,15 @@ const MAX_ENTRIES: usize = 2000;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Entry {
     Tool(ToolEvent),
-    Imap { ts: String, line: String },
-    Log { ts: String, level: String, msg: String },
+    Imap {
+        ts: String,
+        line: String,
+    },
+    Log {
+        ts: String,
+        level: String,
+        msg: String,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -46,12 +53,19 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(socket: PathBuf) -> Self {
-        Self { socket, ..Default::default() }
+        Self {
+            socket,
+            ..Default::default()
+        }
     }
 
     /// A (re)connected server replays its buffer, so start from scratch.
     pub fn attach(&mut self) {
-        *self = Self { socket: std::mem::take(&mut self.socket), show_imap: self.show_imap, ..Default::default() };
+        *self = Self {
+            socket: std::mem::take(&mut self.socket),
+            show_imap: self.show_imap,
+            ..Default::default()
+        };
         self.attached = true;
     }
 
@@ -89,7 +103,10 @@ impl AppState {
     }
 
     pub fn visible(&self) -> Vec<&Entry> {
-        self.entries.iter().filter(|e| self.show_imap || !matches!(e, Entry::Imap { .. })).collect()
+        self.entries
+            .iter()
+            .filter(|e| self.show_imap || !matches!(e, Entry::Imap { .. }))
+            .collect()
     }
 
     fn current(&self, len: usize) -> Option<usize> {
@@ -154,7 +171,11 @@ fn clock(ts: &str) -> &str {
 }
 
 fn yes_no(v: bool) -> Span<'static> {
-    if v { Span::styled("✓", Style::new().fg(Color::Green)) } else { Span::styled("✗", Style::new().fg(Color::Red)) }
+    if v {
+        Span::styled("✓", Style::new().fg(Color::Green))
+    } else {
+        Span::styled("✗", Style::new().fg(Color::Red))
+    }
 }
 
 fn header(state: &AppState) -> Vec<Line<'static>> {
@@ -175,7 +196,9 @@ fn header(state: &AppState) -> Vec<Line<'static>> {
                 Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
             )),
             Line::from(format!("Socket: {}", state.socket.display())),
-            Line::from("Der Server wird von Claude gestartet; der Monitor verbindet sich automatisch."),
+            Line::from(
+                "Der Server wird von Claude gestartet; der Monitor verbindet sich automatisch.",
+            ),
         ];
     }
     let s = &state.status;
@@ -184,12 +207,23 @@ fn header(state: &AppState) -> Vec<Line<'static>> {
         ConnState::Connecting => ("◌", "verbinde …", Color::Yellow),
         ConnState::Disconnected => ("○", "getrennt", Color::Yellow),
         ConnState::Error => ("✗", "Fehler", Color::Red),
-        ConnState::Idle => ("○", "noch keine Verbindung (erster Tool-Aufruf verbindet)", Color::Gray),
+        ConnState::Idle => (
+            "○",
+            "noch keine Verbindung (erster Tool-Aufruf verbindet)",
+            Color::Gray,
+        ),
     };
-    let trust = if s.pinned { "Zertifikat gepinnt" } else { "Zertifikat NICHT geprüft" };
+    let trust = if s.pinned {
+        "Zertifikat gepinnt"
+    } else {
+        "Zertifikat NICHT geprüft"
+    };
     let mut lines = vec![
         Line::from(vec![
-            Span::styled(format!("{dot} {label}"), Style::new().fg(color).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("{dot} {label}"),
+                Style::new().fg(color).add_modifier(Modifier::BOLD),
+            ),
             Span::raw(format!("   {}:{}   {}   {trust}", s.host, s.port, s.tls)),
         ]),
         Line::from(vec![
@@ -204,15 +238,25 @@ fn header(state: &AppState) -> Vec<Line<'static>> {
             yes_no(s.has_uidplus),
         ]),
         Line::from(vec![
-            Span::raw(format!("Tool-Aufrufe: {}   Änderungen: {}   ", state.calls, state.changes)),
+            Span::raw(format!(
+                "Tool-Aufrufe: {}   Änderungen: {}   ",
+                state.calls, state.changes
+            )),
             Span::styled(
                 format!("Fehler: {}", state.errors),
-                if state.errors > 0 { Style::new().fg(Color::Red) } else { Style::new() },
+                if state.errors > 0 {
+                    Style::new().fg(Color::Red)
+                } else {
+                    Style::new()
+                },
             ),
         ]),
     ];
     if let Some(e) = &s.last_error {
-        lines.push(Line::from(Span::styled(format!("Letzter Fehler: {e}"), Style::new().fg(Color::Red))));
+        lines.push(Line::from(Span::styled(
+            format!("Letzter Fehler: {e}"),
+            Style::new().fg(Color::Red),
+        )));
     }
     lines
 }
@@ -228,15 +272,24 @@ fn entry_line(e: &Entry) -> Line<'static> {
                 ("✓", Style::new().fg(Color::Green))
             };
             let mut spans = vec![
-                Span::styled(format!("{}  ", clock(&t.ts)), Style::new().fg(Color::DarkGray)),
-                Span::styled(format!("{:<17}", t.tool), Style::new().add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("{}  ", clock(&t.ts)),
+                    Style::new().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    format!("{:<17}", t.tool),
+                    Style::new().add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(format!("{}  ", t.summary)),
                 Span::styled(mark.to_string(), style),
             ];
             if let Some(err) = &t.error {
                 spans.push(Span::styled(format!(" {err}"), Style::new().fg(Color::Red)));
             }
-            spans.push(Span::styled(format!("  {} ms", t.duration_ms), Style::new().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                format!("  {} ms", t.duration_ms),
+                Style::new().fg(Color::DarkGray),
+            ));
             Line::from(spans)
         }
         Entry::Imap { ts, line } => Line::from(vec![
@@ -261,20 +314,34 @@ fn detail_lines(e: &Entry) -> Vec<Line<'static>> {
     match e {
         Entry::Tool(t) => {
             let mut l = vec![
-                Line::from(format!("{} {}  ({} ms)", clock(&t.ts), t.tool, t.duration_ms)),
+                Line::from(format!(
+                    "{} {}  ({} ms)",
+                    clock(&t.ts),
+                    t.tool,
+                    t.duration_ms
+                )),
                 Line::from(t.summary.clone()),
                 Line::from(""),
             ];
             if let Some(err) = &t.error {
-                l.push(Line::from(Span::styled(format!("Fehler: {err}"), Style::new().fg(Color::Red))));
+                l.push(Line::from(Span::styled(
+                    format!("Fehler: {err}"),
+                    Style::new().fg(Color::Red),
+                )));
             }
             if t.dry_run {
                 l.push(Line::from("Nur Probelauf (dry_run) – nichts geändert."));
             }
             if !t.affected.is_empty() {
-                l.push(Line::from(format!("Betroffene Mails ({}):", t.affected.len())));
+                l.push(Line::from(format!(
+                    "Betroffene Mails ({}):",
+                    t.affected.len()
+                )));
                 for m in &t.affected {
-                    l.push(Line::from(format!("  UID {:<7} {:<30} {}", m.uid, m.from, m.subject)));
+                    l.push(Line::from(format!(
+                        "  UID {:<7} {:<30} {}",
+                        m.uid, m.from, m.subject
+                    )));
                 }
             }
             l
@@ -287,7 +354,12 @@ fn detail_lines(e: &Entry) -> Vec<Line<'static>> {
 fn centered(area: Rect, pct_w: u16, pct_h: u16) -> Rect {
     let w = area.width * pct_w / 100;
     let h = area.height * pct_h / 100;
-    Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h }
+    Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    }
 }
 
 pub fn render(state: &AppState, f: &mut Frame) {
@@ -300,18 +372,32 @@ pub fn render(state: &AppState, f: &mut Frame) {
     .areas(f.area());
 
     let title = format!(" mail-mcp-rs monitor {} ", env!("CARGO_PKG_VERSION"));
-    f.render_widget(Paragraph::new(head).block(Block::default().borders(Borders::ALL).title(title)), top);
+    f.render_widget(
+        Paragraph::new(head).block(Block::default().borders(Borders::ALL).title(title)),
+        top,
+    );
 
     let visible = state.visible();
-    let items: Vec<ListItem> = visible.iter().map(|e| ListItem::new(entry_line(e))).collect();
+    let items: Vec<ListItem> = visible
+        .iter()
+        .map(|e| ListItem::new(entry_line(e)))
+        .collect();
     let mut list_state = ListState::default().with_selected(state.current(visible.len()));
-    let log_title = if state.show_imap { " Protokoll (mit IMAP-Befehlen) " } else { " Protokoll " };
+    let log_title = if state.show_imap {
+        " Protokoll (mit IMAP-Befehlen) "
+    } else {
+        " Protokoll "
+    };
     let list = List::new(items)
         .block(Block::default().borders(Borders::ALL).title(log_title))
         .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
     f.render_stateful_widget(list, mid, &mut list_state);
 
-    let follow = if state.selected.is_none() { "folgt" } else { "angehalten (End = folgen)" };
+    let follow = if state.selected.is_none() {
+        "folgt"
+    } else {
+        "angehalten (End = folgen)"
+    };
     f.render_widget(
         Paragraph::new(format!(
             " q Beenden  ↑↓ Scrollen  Enter Details  i IMAP-Befehle {}  │ {follow}",
@@ -329,7 +415,11 @@ pub fn render(state: &AppState, f: &mut Frame) {
         f.render_widget(
             Paragraph::new(detail_lines(e))
                 .wrap(Wrap { trim: false })
-                .block(Block::default().borders(Borders::ALL).title(" Details (Esc schließt) ")),
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" Details (Esc schließt) "),
+                ),
             area,
         );
     }
@@ -467,7 +557,11 @@ mod tests {
             dry_run,
             duration_ms: 210,
             affected: (0..affected)
-                .map(|i| AffectedMsg { uid: i as u32 + 1, from: "shop@example.com".into(), subject: format!("Rechnung {i}") })
+                .map(|i| AffectedMsg {
+                    uid: i as u32 + 1,
+                    from: "shop@example.com".into(),
+                    subject: format!("Rechnung {i}"),
+                })
                 .collect(),
         })
     }
@@ -494,7 +588,10 @@ mod tests {
         if w == 0 {
             return String::new();
         }
-        buf.content.chunks(w as usize).map(|row| row.iter().map(|c| c.symbol()).collect::<String>() + "\n").collect()
+        buf.content
+            .chunks(w as usize)
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>() + "\n")
+            .collect()
     }
 
     #[test]
@@ -513,7 +610,10 @@ mod tests {
     fn imap_lines_hidden_until_toggled() {
         let mut s = AppState::new("/s".into());
         s.apply(tool("search_messages", true, false, 0));
-        s.apply(Event::Imap { ts: "t".into(), line: "A1 NOOP".into() });
+        s.apply(Event::Imap {
+            ts: "t".into(),
+            line: "A1 NOOP".into(),
+        });
         assert_eq!(s.visible().len(), 1);
         s.key(KeyCode::Char('i'), KeyModifiers::NONE);
         assert_eq!(s.visible().len(), 2);

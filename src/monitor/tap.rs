@@ -38,7 +38,9 @@ impl LineAssembler {
                     self.buf.extend_from_slice(&data[..i]);
                     data = &data[i + 1..];
                     let raw = std::mem::take(&mut self.buf);
-                    let line = String::from_utf8_lossy(&raw).trim_end_matches('\r').to_string();
+                    let line = String::from_utf8_lossy(&raw)
+                        .trim_end_matches('\r')
+                        .to_string();
                     let literal = literal_size(&line);
                     if !line.is_empty() {
                         out.push(sanitize(line));
@@ -73,7 +75,9 @@ fn sanitize(line: String) -> String {
     let mut parts = line.splitn(3, ' ');
     let tag = parts.next().unwrap_or_default();
     match parts.next() {
-        Some(cmd) if cmd.eq_ignore_ascii_case("LOGIN") || cmd.eq_ignore_ascii_case("AUTHENTICATE") => {
+        Some(cmd)
+            if cmd.eq_ignore_ascii_case("LOGIN") || cmd.eq_ignore_ascii_case("AUTHENTICATE") =>
+        {
             format!("{tag} {cmd} <redacted>")
         }
         _ => line,
@@ -89,7 +93,11 @@ pub struct Tap<S> {
 
 impl<S> Tap<S> {
     pub fn new(inner: S, hub: Arc<Hub>) -> Self {
-        Self { inner, lines: LineAssembler::default(), hub }
+        Self {
+            inner,
+            lines: LineAssembler::default(),
+            hub,
+        }
     }
 }
 
@@ -100,18 +108,29 @@ impl<S> std::fmt::Debug for Tap<S> {
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Tap<S> {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for Tap<S> {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
         let res = Pin::new(&mut this.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = &res {
             for line in this.lines.push(&buf[..*n]) {
-                this.hub.publish(Event::Imap { ts: super::now(), line });
+                this.hub.publish(Event::Imap {
+                    ts: super::now(),
+                    line,
+                });
             }
         }
         res

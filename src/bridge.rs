@@ -24,10 +24,15 @@ pub enum MailboxKind {
 }
 
 /// System mailboxes the Bridge exposes at the top level.
-const SYSTEM: &[&str] = &[INBOX, "Sent", DRAFTS, ARCHIVE, "Spam", TRASH, "Starred", ALL_MAIL];
+const SYSTEM: &[&str] = &[
+    INBOX, "Sent", DRAFTS, ARCHIVE, "Spam", TRASH, "Starred", ALL_MAIL,
+];
 
 fn system_name(name: &str) -> Option<&'static str> {
-    SYSTEM.iter().copied().find(|s| s.eq_ignore_ascii_case(name))
+    SYSTEM
+        .iter()
+        .copied()
+        .find(|s| s.eq_ignore_ascii_case(name))
 }
 
 pub fn classify(name: &str) -> MailboxKind {
@@ -111,7 +116,11 @@ pub fn uid_set(uids: &[u32]) -> anyhow::Result<String> {
             i += 1;
             end = v[i];
         }
-        parts.push(if start == end { start.to_string() } else { format!("{start}:{end}") });
+        parts.push(if start == end {
+            start.to_string()
+        } else {
+            format!("{start}:{end}")
+        });
         i += 1;
     }
     Ok(parts.join(","))
@@ -147,7 +156,10 @@ mod tests {
         assert_eq!(folder_mailbox("Archive").unwrap(), "Archive");
         assert_eq!(folder_mailbox("inbox").unwrap(), "INBOX");
         assert_eq!(folder_mailbox("Projekte").unwrap(), "Folders/Projekte");
-        assert_eq!(folder_mailbox("Folders/Projekte").unwrap(), "Folders/Projekte");
+        assert_eq!(
+            folder_mailbox("Folders/Projekte").unwrap(),
+            "Folders/Projekte"
+        );
         assert!(folder_mailbox("Labels/X").is_err());
         assert!(folder_mailbox("").is_err());
         assert_eq!(folder_mailbox("spam").unwrap(), "Spam");

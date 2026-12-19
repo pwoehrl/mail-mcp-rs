@@ -33,22 +33,33 @@ fn fallback_dir() -> PathBuf {
 /// us and closed to everyone else. Otherwise another local user could have
 /// planted it (e.g. under /tmp) to feed the monitor fake events.
 pub fn check_dir(dir: &Path) -> anyhow::Result<()> {
-    let meta = std::fs::symlink_metadata(dir).with_context(|| format!("cannot inspect {}", dir.display()))?;
+    let meta = std::fs::symlink_metadata(dir)
+        .with_context(|| format!("cannot inspect {}", dir.display()))?;
     if !meta.file_type().is_dir() {
         bail!("{} is not a directory", dir.display());
     }
     if meta.uid() != euid() {
-        bail!("{} belongs to another user (uid {})", dir.display(), meta.uid());
+        bail!(
+            "{} belongs to another user (uid {})",
+            dir.display(),
+            meta.uid()
+        );
     }
     if meta.permissions().mode() & 0o077 != 0 {
-        bail!("{} is accessible by other users (mode {:o})", dir.display(), meta.permissions().mode() & 0o777);
+        bail!(
+            "{} is accessible by other users (mode {:o})",
+            dir.display(),
+            meta.permissions().mode() & 0o777
+        );
     }
     Ok(())
 }
 
 /// Binds the socket and serves clients in the background.
 pub async fn serve(hub: Arc<Hub>, path: &Path) -> anyhow::Result<tokio::task::JoinHandle<()>> {
-    let dir = path.parent().context("socket path has no parent directory")?;
+    let dir = path
+        .parent()
+        .context("socket path has no parent directory")?;
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -62,11 +73,16 @@ pub async fn serve(hub: Arc<Hub>, path: &Path) -> anyhow::Result<tokio::task::Jo
     check_dir(dir)?;
     if path.exists() {
         if UnixStream::connect(path).await.is_ok() {
-            bail!("another mail-mcp-rs instance already serves the monitor at {}", path.display());
+            bail!(
+                "another mail-mcp-rs instance already serves the monitor at {}",
+                path.display()
+            );
         }
-        std::fs::remove_file(path).with_context(|| format!("cannot remove stale {}", path.display()))?;
+        std::fs::remove_file(path)
+            .with_context(|| format!("cannot remove stale {}", path.display()))?;
     }
-    let listener = UnixListener::bind(path).with_context(|| format!("cannot bind {}", path.display()))?;
+    let listener =
+        UnixListener::bind(path).with_context(|| format!("cannot bind {}", path.display()))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(tokio::spawn(async move {
         loop {
@@ -119,13 +135,21 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     fn temp_sock() -> PathBuf {
-        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        std::env::temp_dir().join(format!("mmcp-{}-{n}", std::process::id())).join("m.sock")
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!("mmcp-{}-{n}", std::process::id()))
+            .join("m.sock")
     }
 
     async fn read_event(r: &mut BufReader<UnixStream>) -> Event {
         let mut line = String::new();
-        tokio::time::timeout(std::time::Duration::from_secs(5), r.read_line(&mut line)).await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), r.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
         serde_json::from_str(&line).unwrap()
     }
 
@@ -140,7 +164,10 @@ mod tests {
         assert!(matches!(read_event(&mut r).await, Event::Log { msg, .. } if msg == "before"));
         hub.log("info", "after");
         assert!(matches!(read_event(&mut r).await, Event::Log { msg, .. } if msg == "after"));
-        let mode = std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode();
+        let mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o700);
     }
 
@@ -160,7 +187,10 @@ mod tests {
         let dir = base.parent().unwrap().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(check_dir(&dir).is_err(), "group/world-accessible dir accepted");
+        assert!(
+            check_dir(&dir).is_err(),
+            "group/world-accessible dir accepted"
+        );
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(check_dir(&dir).is_ok());
         let link = dir.with_extension("link");
@@ -176,7 +206,10 @@ mod tests {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777)).unwrap();
         // Our own directory gets tightened; the check then passes.
         serve(Hub::new(), &path).await.unwrap();
-        assert_eq!(std::fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 
     #[test]
