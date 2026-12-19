@@ -40,6 +40,8 @@ pub struct AppState {
     /// Index into `visible()`; `None` follows the newest entry.
     pub selected: Option<usize>,
     pub detail: bool,
+    /// Why the socket directory was not trusted, if it was not.
+    pub refused: Option<String>,
 }
 
 impl AppState {
@@ -123,7 +125,15 @@ impl AppState {
             KeyCode::PageDown => self.move_by(15),
             KeyCode::Home | KeyCode::Char('g') => self.selected = Some(0),
             KeyCode::End | KeyCode::Char('G') => self.selected = None,
-            KeyCode::Enter => self.detail = !self.detail && self.selected_entry().is_some(),
+            KeyCode::Enter => {
+                if self.detail {
+                    self.detail = false;
+                } else if let Some(cur) = self.current(self.visible().len()) {
+                    // Pin the entry so new events do not replace the popup.
+                    self.selected = Some(cur);
+                    self.detail = true;
+                }
+            }
             KeyCode::Char('i') => {
                 self.show_imap = !self.show_imap;
                 self.selected = None;
@@ -149,6 +159,16 @@ fn yes_no(v: bool) -> Span<'static> {
 
 fn header(state: &AppState) -> Vec<Line<'static>> {
     if !state.attached {
+        if let Some(why) = &state.refused {
+            return vec![
+                Line::from(Span::styled(
+                    "✗ Socket-Verzeichnis nicht vertrauenswürdig – Monitor verbindet sich nicht",
+                    Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(why.clone()),
+                Line::from(format!("Socket: {}", state.socket.display())),
+            ];
+        }
         return vec![
             Line::from(Span::styled(
                 "○ kein Server – warte auf mail-mcp-rs …",
@@ -317,6 +337,7 @@ pub fn render(state: &AppState, f: &mut Frame) {
 
 enum Msg {
     Key(KeyCode, KeyModifiers),
+    Refused(String),
     Attached,
     Detached,
     Event(Box<Event>),
@@ -325,6 +346,16 @@ enum Msg {
 
 async fn read_socket(path: PathBuf, tx: mpsc::UnboundedSender<Msg>) {
     loop {
+        if let Some(dir) = path.parent()
+            && path.exists()
+            && let Err(e) = super::socket::check_dir(dir)
+        {
+            if tx.send(Msg::Refused(format!("{e:#}"))).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
         if let Ok(stream) = UnixStream::connect(&path).await {
             if tx.send(Msg::Attached).is_err() {
                 return;
@@ -390,6 +421,7 @@ pub async fn run(path: &Path) -> anyhow::Result<()> {
                         break;
                     }
                 }
+                Msg::Refused(why) => state.refused = Some(why),
                 Msg::Attached => state.attach(),
                 Msg::Detached => state.detach(),
                 Msg::Event(e) => state.apply(*e),
@@ -403,6 +435,7 @@ pub async fn run(path: &Path) -> anyhow::Result<()> {
                             return Ok(());
                         }
                     }
+                    Msg::Refused(why) => state.refused = Some(why),
                     Msg::Attached => state.attach(),
                     Msg::Detached => state.detach(),
                     Msg::Event(e) => state.apply(*e),
@@ -540,6 +573,27 @@ mod tests {
         s.key(KeyCode::Enter, KeyModifiers::NONE);
         let out = screen(&s, 110, 24);
         assert!(out.contains("Rechnung 1"), "{out}");
+    }
+
+    #[test]
+    fn detail_stays_on_opened_entry_while_new_events_arrive() {
+        let mut s = AppState::new("/s".into());
+        s.attach();
+        s.apply(tool("add_label", true, false, 2));
+        s.key(KeyCode::Enter, KeyModifiers::NONE);
+        s.apply(tool("search_messages", true, false, 0));
+        match s.selected_entry() {
+            Some(Entry::Tool(t)) => assert_eq!(t.tool, "add_label"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn waiting_screen_shows_refused_socket_dir() {
+        let mut s = AppState::new("/tmp/x/monitor.sock".into());
+        s.refused = Some("directory is not private".into());
+        let out = screen(&s, 100, 12);
+        assert!(out.contains("directory is not private"), "{out}");
     }
 
     #[test]

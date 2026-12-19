@@ -1162,6 +1162,7 @@ dependencies = [
  "chrono",
  "crossterm",
  "futures",
+ "libc",
  "mail-builder",
  "mail-parser",
  "ratatui",

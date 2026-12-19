@@ -17,11 +17,33 @@ pub fn socket_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
         return PathBuf::from(dir).join("mail-mcp-rs").join("monitor.sock");
     }
-    let uid = std::env::var_os("HOME")
-        .and_then(|h| std::fs::metadata(h).ok())
-        .map(|m| m.uid().to_string())
-        .unwrap_or_else(|| "user".into());
-    std::env::temp_dir().join(format!("mail-mcp-rs-{uid}")).join("monitor.sock")
+    fallback_dir().join("monitor.sock")
+}
+
+fn euid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+fn fallback_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("mail-mcp-rs-{}", euid()))
+}
+
+/// The socket directory must be a real directory (not a symlink), owned by
+/// us and closed to everyone else. Otherwise another local user could have
+/// planted it (e.g. under /tmp) to feed the monitor fake events.
+pub fn check_dir(dir: &Path) -> anyhow::Result<()> {
+    let meta = std::fs::symlink_metadata(dir).with_context(|| format!("cannot inspect {}", dir.display()))?;
+    if !meta.file_type().is_dir() {
+        bail!("{} is not a directory", dir.display());
+    }
+    if meta.uid() != euid() {
+        bail!("{} belongs to another user (uid {})", dir.display(), meta.uid());
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        bail!("{} is accessible by other users (mode {:o})", dir.display(), meta.permissions().mode() & 0o777);
+    }
+    Ok(())
 }
 
 /// Binds the socket and serves clients in the background.
@@ -32,11 +54,12 @@ pub async fn serve(hub: Arc<Hub>, path: &Path) -> anyhow::Result<tokio::task::Jo
         .mode(0o700)
         .create(dir)
         .with_context(|| format!("cannot create {}", dir.display()))?;
-    let meta = std::fs::metadata(dir)?;
-    if meta.permissions().mode() & 0o077 != 0 {
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_dir() && meta.uid() == euid() && meta.permissions().mode() & 0o077 != 0 {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
             .with_context(|| format!("cannot restrict permissions of {}", dir.display()))?;
     }
+    check_dir(dir)?;
     if path.exists() {
         if UnixStream::connect(path).await.is_ok() {
             bail!("another mail-mcp-rs instance already serves the monitor at {}", path.display());
@@ -52,8 +75,9 @@ pub async fn serve(hub: Arc<Hub>, path: &Path) -> anyhow::Result<tokio::task::Jo
                     tokio::spawn(client(hub.clone(), stream));
                 }
                 Err(e) => {
+                    // Usually transient (e.g. out of file descriptors): keep serving.
                     tracing::warn!("monitor socket accept failed: {e}");
-                    return;
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
             }
         }
@@ -128,6 +152,38 @@ mod tests {
         assert!(path.exists());
         serve(Hub::new(), &path).await.unwrap();
         assert!(UnixStream::connect(&path).await.is_ok());
+    }
+
+    #[test]
+    fn socket_dir_must_be_private_real_directory() {
+        let base = temp_sock();
+        let dir = base.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(check_dir(&dir).is_err(), "group/world-accessible dir accepted");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(check_dir(&dir).is_ok());
+        let link = dir.with_extension("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(check_dir(&link).is_err(), "symlink accepted");
+    }
+
+    #[tokio::test]
+    async fn serve_refuses_preexisting_open_directory() {
+        let path = temp_sock();
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        // Our own directory gets tightened; the check then passes.
+        serve(Hub::new(), &path).await.unwrap();
+        assert_eq!(std::fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn fallback_path_uses_effective_uid() {
+        let uid = unsafe { libc::geteuid() };
+        let p = fallback_dir();
+        assert!(p.ends_with(format!("mail-mcp-rs-{uid}")), "{}", p.display());
     }
 
     #[tokio::test]
