@@ -38,6 +38,9 @@ pub struct Config {
     /// Serve live events for `mail-mcp-rs monitor` on a local Unix socket.
     #[serde(default = "default_true")]
     pub monitor: bool,
+    /// Socket path for the monitor; default `$XDG_RUNTIME_DIR/mail-mcp-rs/monitor.sock`.
+    #[serde(default)]
+    pub monitor_socket: Option<PathBuf>,
 }
 
 fn default_host() -> String {
@@ -144,6 +147,22 @@ mod tests {
         assert!(!c.accept_invalid_certs);
         assert_eq!(c.snippet_chars, 200);
         assert_eq!(c.max_results, 50);
+    }
+
+    #[test]
+    fn monitor_socket_path_is_configurable() {
+        let c =
+            Config::from_toml_str("username = \"me\"\nmonitor_socket = \"/run/x/m.sock\"").unwrap();
+        assert_eq!(
+            c.monitor_socket.as_deref(),
+            Some(Path::new("/run/x/m.sock"))
+        );
+        assert!(
+            Config::from_toml_str("username = \"me\"")
+                .unwrap()
+                .monitor_socket
+                .is_none()
+        );
     }
 
     #[test]

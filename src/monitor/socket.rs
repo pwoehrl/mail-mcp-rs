@@ -71,13 +71,16 @@ pub async fn serve(hub: Arc<Hub>, path: &Path) -> anyhow::Result<tokio::task::Jo
             .with_context(|| format!("cannot restrict permissions of {}", dir.display()))?;
     }
     check_dir(dir)?;
+    // Whoever holds the lock owns the socket; the lock is released when the
+    // process exits (or the listener task ends), even after a crash.
+    let lock = try_lock(&path.with_extension("lock"))?.with_context(|| {
+        format!(
+            "another mail-mcp-rs instance already serves the monitor at {}",
+            path.display()
+        )
+    })?;
     if path.exists() {
-        if UnixStream::connect(path).await.is_ok() {
-            bail!(
-                "another mail-mcp-rs instance already serves the monitor at {}",
-                path.display()
-            );
-        }
+        // We hold the lock, so any existing socket file is stale.
         std::fs::remove_file(path)
             .with_context(|| format!("cannot remove stale {}", path.display()))?;
     }
@@ -85,6 +88,7 @@ pub async fn serve(hub: Arc<Hub>, path: &Path) -> anyhow::Result<tokio::task::Jo
         UnixListener::bind(path).with_context(|| format!("cannot bind {}", path.display()))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(tokio::spawn(async move {
+        let _lock = lock;
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
@@ -98,6 +102,52 @@ pub async fn serve(hub: Arc<Hub>, path: &Path) -> anyhow::Result<tokio::task::Jo
             }
         }
     }))
+}
+
+/// Takes an exclusive, non-blocking `flock` on `path`. `Ok(None)` if another
+/// process holds it.
+fn try_lock(path: &Path) -> anyhow::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    // SAFETY: valid open file descriptor; flock has no other preconditions.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return Ok(Some(file));
+    }
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::WouldBlock {
+        Ok(None)
+    } else {
+        Err(err).with_context(|| format!("cannot lock {}", path.display()))
+    }
+}
+
+/// Serves the monitor now if possible; otherwise keeps trying in the
+/// background every `retry`, so a second server takes over once the first
+/// one exits. Never fails: the MCP server must run either way.
+pub async fn serve_with_takeover(hub: Arc<Hub>, path: PathBuf, retry: std::time::Duration) {
+    match serve(hub.clone(), &path).await {
+        Ok(_) => tracing::info!("monitor socket at {}", path.display()),
+        Err(e) => {
+            tracing::warn!("monitor not available yet: {e:#}; will retry");
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(retry).await;
+                    if serve(hub.clone(), &path).await.is_ok() {
+                        tracing::info!("monitor socket taken over at {}", path.display());
+                        return;
+                    }
+                }
+            });
+        }
+    }
 }
 
 async fn send(stream: &mut UnixStream, event: &Event) -> std::io::Result<()> {
@@ -217,6 +267,46 @@ mod tests {
         let uid = unsafe { libc::geteuid() };
         let p = fallback_dir();
         assert!(p.ends_with(format!("mail-mcp-rs-{uid}")), "{}", p.display());
+    }
+
+    #[tokio::test]
+    async fn servers_starting_at_once_get_exactly_one_monitor() {
+        let path = temp_sock();
+        let (a, b) = tokio::join!(serve(Hub::new(), &path), serve(Hub::new(), &path));
+        assert_eq!(
+            a.is_ok() as u8 + b.is_ok() as u8,
+            1,
+            "{:?} / {:?}",
+            a.err(),
+            b.err()
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_server_takes_over_when_first_stops() {
+        let path = temp_sock();
+        let first = serve(Hub::new(), &path).await.unwrap();
+        let hub_b = Hub::new();
+        hub_b.log("info", "from-b");
+        serve_with_takeover(hub_b, path.clone(), std::time::Duration::from_millis(100)).await;
+        first.abort();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Ok(stream) = UnixStream::connect(&path).await {
+                let mut r = BufReader::new(stream);
+                let _status = read_event(&mut r).await;
+                if let Event::Log { msg, .. } = read_event(&mut r).await
+                    && msg == "from-b"
+                {
+                    break;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "second server never took over"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 
     #[tokio::test]

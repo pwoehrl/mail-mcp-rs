@@ -18,3 +18,4 @@ cert_path = "/home/du/.config/mail-mcp-rs/bridge.pem"   # empfohlen: exaktes Zer
 # max_results   = 50     # Obergrenze für Suchergebnisse pro Aufruf
 # timeout_secs  = 30     # Wartezeit für Verbindung/Login; eine Operation darf 4× so lange dauern
 # monitor       = true   # Live-Ansicht für `mail-mcp-rs monitor` (lokaler Unix-Socket)
+# monitor_socket = "/run/user/1000/mail-mcp-rs/monitor.sock"   # eigener Pfad; dann `mail-mcp-rs monitor --socket <pfad>`

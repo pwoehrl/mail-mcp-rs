@@ -20,20 +20,32 @@ mail-mcp-rs – MCP server for Proton Mail Bridge (stdio)
 
 USAGE:
     mail-mcp-rs [--config <path>]     MCP server (started by Claude)
-    mail-mcp-rs monitor               live view of a running server
+    mail-mcp-rs monitor [--socket <path>]
+                                      live view of a running server
 
 Config default: $XDG_CONFIG_HOME/mail-mcp-rs/config.toml (or ~/.config/…)
 Password: environment variable MAIL_MCP_PASSWORD (the Bridge password)";
 
 enum Command {
     Serve(Option<PathBuf>),
-    Monitor,
+    /// Optional `--socket` path.
+    Monitor(Option<PathBuf>),
 }
 
-fn parse_args() -> anyhow::Result<Command> {
-    let mut args = std::env::args().skip(1).peekable();
+fn parse_args_from(args: impl Iterator<Item = String>) -> anyhow::Result<Command> {
+    let mut args = args.peekable();
     if args.peek().map(String::as_str) == Some("monitor") {
-        return Ok(Command::Monitor);
+        args.next();
+        let mut socket = None;
+        while let Some(a) = args.next() {
+            match a.as_str() {
+                "-s" | "--socket" => {
+                    socket = Some(PathBuf::from(args.next().context("--socket needs a path")?))
+                }
+                other => bail!("unknown argument {other:?}\n\n{USAGE}"),
+            }
+        }
+        return Ok(Command::Monitor(socket));
     }
     let mut config = None;
     while let Some(a) = args.next() {
@@ -55,14 +67,21 @@ fn parse_args() -> anyhow::Result<Command> {
     Ok(Command::Serve(config))
 }
 
+fn parse_args() -> anyhow::Result<Command> {
+    parse_args_from(std::env::args().skip(1))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let config_path = match parse_args()? {
         Command::Serve(p) => p,
         #[cfg(unix)]
-        Command::Monitor => return monitor::tui::run(&monitor::socket::socket_path()).await,
+        Command::Monitor(socket) => {
+            let path = socket.unwrap_or_else(monitor::socket::socket_path);
+            return monitor::tui::run(&path).await;
+        }
         #[cfg(not(unix))]
-        Command::Monitor => bail!("the monitor needs Unix domain sockets (Linux/macOS)"),
+        Command::Monitor(_) => bail!("the monitor needs Unix domain sockets (Linux/macOS)"),
     };
 
     // stdout carries the MCP protocol; logs go to stderr.
@@ -82,11 +101,12 @@ async fn main() -> anyhow::Result<()> {
     let hub = monitor::Hub::new();
     #[cfg(unix)]
     if cfg.monitor {
-        let path = monitor::socket::socket_path();
-        match monitor::socket::serve(hub.clone(), &path).await {
-            Ok(_) => tracing::info!("monitor socket at {}", path.display()),
-            Err(e) => tracing::warn!("monitor disabled: {e:#}"),
-        }
+        let path = cfg
+            .monitor_socket
+            .clone()
+            .unwrap_or_else(monitor::socket::socket_path);
+        monitor::socket::serve_with_takeover(hub.clone(), path, std::time::Duration::from_secs(5))
+            .await;
     }
     let server = server::MailServer::new(imap::Mail::new(cfg, password, hub.clone()));
     let running = server
@@ -95,4 +115,36 @@ async fn main() -> anyhow::Result<()> {
         .context("MCP server failed to start")?;
     running.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> anyhow::Result<Command> {
+        parse_args_from(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn monitor_accepts_socket_option() {
+        assert!(matches!(
+            parse(&["monitor"]).unwrap(),
+            Command::Monitor(None)
+        ));
+        match parse(&["monitor", "--socket", "/tmp/s.sock"]).unwrap() {
+            Command::Monitor(Some(p)) => assert_eq!(p, PathBuf::from("/tmp/s.sock")),
+            _ => panic!("expected monitor with socket"),
+        }
+        assert!(parse(&["monitor", "--socket"]).is_err());
+        assert!(parse(&["monitor", "--bogus"]).is_err());
+    }
+
+    #[test]
+    fn serve_accepts_config_option() {
+        match parse(&["--config", "/x.toml"]).unwrap() {
+            Command::Serve(Some(p)) => assert_eq!(p, PathBuf::from("/x.toml")),
+            _ => panic!("expected serve"),
+        }
+        assert!(matches!(parse(&[]).unwrap(), Command::Serve(None)));
+    }
 }
