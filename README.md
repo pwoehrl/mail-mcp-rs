@@ -1,0 +1,1 @@
+# mail-mcp-rs
