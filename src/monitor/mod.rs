@@ -2,6 +2,8 @@
 //! shows them in a terminal UI.
 
 pub mod hub;
+#[cfg(unix)]
+pub mod socket;
 pub mod tap;
 
 pub use hub::{AffectedMsg, ConnState, Event, Hub, StatusInfo, ToolEvent};
