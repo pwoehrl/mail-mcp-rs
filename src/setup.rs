@@ -21,6 +21,165 @@ pub trait Prompter {
     fn confirm(&mut self, question: &str, default: bool) -> anyhow::Result<bool>;
 }
 
+/// Everything outside the config directory: the `claude` CLI, Claude
+/// Desktop's config file and our own executable path.
+pub trait Integrations {
+    fn exe(&self) -> PathBuf;
+    fn claude_code_available(&self) -> bool;
+    /// Runs `claude` with `args`; the error carries its output.
+    fn claude_mcp_add(&self, args: &[String]) -> anyhow::Result<()>;
+    /// Claude Desktop's config file, if it exists.
+    fn desktop_config(&self) -> Option<PathBuf>;
+}
+
+/// The real system.
+pub struct System;
+
+impl Integrations for System {
+    fn exe(&self) -> PathBuf {
+        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mail-mcp-rs"))
+    }
+
+    fn claude_code_available(&self) -> bool {
+        std::process::Command::new("claude")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    fn claude_mcp_add(&self, args: &[String]) -> anyhow::Result<()> {
+        let out = std::process::Command::new("claude")
+            .args(args)
+            .output()
+            .context("cannot run `claude`")?;
+        if !out.status.success() {
+            let mut msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if msg.is_empty() {
+                msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            }
+            bail!("`claude mcp add` failed: {msg}");
+        }
+        Ok(())
+    }
+
+    fn desktop_config(&self) -> Option<PathBuf> {
+        let path = if cfg!(target_os = "macos") {
+            PathBuf::from(std::env::var_os("HOME")?)
+                .join("Library/Application Support/Claude/claude_desktop_config.json")
+        } else if cfg!(windows) {
+            PathBuf::from(std::env::var_os("APPDATA")?)
+                .join("Claude")
+                .join("claude_desktop_config.json")
+        } else {
+            return None;
+        };
+        path.exists().then_some(path)
+    }
+}
+
+const SERVER_NAME: &str = "proton-mail";
+
+/// Arguments for `claude` that register the server for all projects.
+pub fn claude_code_args(exe: &Path, config: &Path, password: &str) -> Vec<String> {
+    let mut v: Vec<String> = ["mcp", "add", "--scope", "user", SERVER_NAME, "-e"]
+        .map(String::from)
+        .to_vec();
+    v.push(format!("{}={password}", crate::config::PASSWORD_ENV));
+    v.push("--".into());
+    v.push(exe.to_string_lossy().into_owned());
+    v.push("--config".into());
+    v.push(config.to_string_lossy().into_owned());
+    v
+}
+
+/// The same command for copying by hand, without the password.
+fn manual_claude_command(exe: &Path, config: &Path) -> String {
+    let q = |p: &Path| {
+        let s = p.to_string_lossy();
+        if s.contains([' ', '\'', '"']) {
+            format!("'{}'", s.replace('\'', "'\\''"))
+        } else {
+            s.into_owned()
+        }
+    };
+    format!(
+        "claude mcp add --scope user {SERVER_NAME} -e {}='<bridge-passwort>' -- {} --config {}",
+        crate::config::PASSWORD_ENV,
+        q(exe),
+        q(config)
+    )
+}
+
+/// Claude Desktop's config with our server set; other content is kept.
+pub fn merge_desktop_config(
+    existing: &str,
+    exe: &Path,
+    config: &Path,
+    password: &str,
+) -> anyhow::Result<String> {
+    let mut root: serde_json::Value = if existing.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str(existing).context("Claude Desktop's config is not valid JSON")?
+    };
+    let obj = root
+        .as_object_mut()
+        .context("Claude Desktop's config is not a JSON object")?;
+    let servers = obj
+        .entry("mcpServers")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .context("`mcpServers` in Claude Desktop's config is not an object")?;
+    servers.insert(
+        SERVER_NAME.into(),
+        serde_json::json!({
+            "command": exe.to_string_lossy(),
+            "args": ["--config", config.to_string_lossy()],
+            "env": { crate::config::PASSWORD_ENV: password },
+        }),
+    );
+    Ok(serde_json::to_string_pretty(&root)? + "\n")
+}
+
+/// Offers to register the server in Claude Code and Claude Desktop.
+/// Failures are reported, not returned: the config is already written.
+fn register(
+    p: &mut dyn Prompter,
+    integ: &dyn Integrations,
+    config: &Path,
+    password: &str,
+) -> anyhow::Result<()> {
+    let exe = integ.exe();
+    let manual = manual_claude_command(&exe, config);
+    if integ.claude_code_available() {
+        if p.confirm("In Claude Code eintragen (für alle Projekte)?", true)? {
+            match integ.claude_mcp_add(&claude_code_args(&exe, config, password)) {
+                Ok(()) => p.say("In Claude Code eingetragen."),
+                Err(e) => p.say(&format!(
+                    "Eintragen in Claude Code fehlgeschlagen: {e:#}\n\
+                     Von Hand (vorher ggf. `claude mcp remove {SERVER_NAME}`):\n  {manual}"
+                )),
+            }
+        }
+    } else {
+        p.say(&format!(
+            "Claude Code nicht gefunden. Zum Eintragen später:\n  {manual}"
+        ));
+    }
+    if let Some(desk) = integ.desktop_config()
+        && p.confirm("In Claude Desktop eintragen?", true)?
+    {
+        let merged = std::fs::read_to_string(&desk)
+            .map_err(anyhow::Error::from)
+            .and_then(|text| merge_desktop_config(&text, &exe, config, password));
+        match merged.and_then(|m| write_with_backup(&desk, &m)) {
+            Ok(_) => p.say("In Claude Desktop eingetragen – Claude Desktop neu starten."),
+            Err(e) => p.say(&format!("{e:#}\n{} wurde nicht geändert.", desk.display())),
+        }
+    }
+    Ok(())
+}
+
 pub struct SetupPaths {
     pub config: PathBuf,
     pub cert: PathBuf,
@@ -149,6 +308,7 @@ pub async fn run_setup(
     p: &mut dyn Prompter,
     paths: &SetupPaths,
     default_port: u16,
+    integ: &dyn Integrations,
 ) -> anyhow::Result<Option<Answers>> {
     if paths.config.exists()
         && !p.confirm(
@@ -225,7 +385,90 @@ pub async fn run_setup(
         p.say(&format!("Alte Config gesichert: {}", bak.display()));
     }
     p.say(&format!("Config geschrieben: {}", paths.config.display()));
+    register(p, integ, &paths.config, &answers.password)?;
+    p.say("Fertig. Prüfen mit: mail-mcp-rs check");
     Ok(Some(answers))
+}
+
+/// Questions on stderr, answers from stdin; the password without echo.
+pub struct Terminal;
+
+impl Terminal {
+    fn read_line() -> anyhow::Result<String> {
+        let mut s = String::new();
+        if std::io::stdin().read_line(&mut s)? == 0 {
+            bail!("aborted");
+        }
+        Ok(s.trim_end_matches(['\r', '\n']).to_string())
+    }
+}
+
+impl Prompter for Terminal {
+    fn say(&mut self, msg: &str) {
+        eprintln!("{msg}");
+    }
+
+    fn line(&mut self, question: &str, default: Option<&str>) -> anyhow::Result<String> {
+        match default {
+            Some(d) => eprint!("{question} [{d}]: "),
+            None => eprint!("{question}: "),
+        }
+        let a = Self::read_line()?;
+        Ok(match (a.trim().is_empty(), default) {
+            (true, Some(d)) => d.to_string(),
+            _ => a,
+        })
+    }
+
+    fn secret(&mut self, question: &str) -> anyhow::Result<String> {
+        use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
+        use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+
+        struct Raw;
+        impl Drop for Raw {
+            fn drop(&mut self) {
+                let _ = disable_raw_mode();
+            }
+        }
+
+        eprint!("{question}: ");
+        enable_raw_mode().context("cannot switch the terminal to password input")?;
+        let raw = Raw;
+        let mut pw = String::new();
+        let result = loop {
+            match read()? {
+                Event::Key(k) if k.kind != KeyEventKind::Release => match k.code {
+                    KeyCode::Enter => break Ok(pw),
+                    KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        break Err(anyhow::anyhow!("aborted"));
+                    }
+                    KeyCode::Char(c) => pw.push(c),
+                    KeyCode::Backspace => {
+                        pw.pop();
+                    }
+                    _ => {}
+                },
+                Event::Paste(s) => pw.push_str(&s),
+                _ => {}
+            }
+        };
+        drop(raw);
+        eprintln!();
+        result
+    }
+
+    fn confirm(&mut self, question: &str, default: bool) -> anyhow::Result<bool> {
+        let hint = if default { "J/n" } else { "j/N" };
+        loop {
+            eprint!("{question} [{hint}]: ");
+            match Self::read_line()?.trim().to_lowercase().as_str() {
+                "" => return Ok(default),
+                "j" | "ja" | "y" | "yes" => return Ok(true),
+                "n" | "nein" | "no" => return Ok(false),
+                _ => eprintln!("Bitte j oder n eingeben."),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -337,7 +580,10 @@ mod tests {
         let paths = SetupPaths::for_config(dir.0.join("config.toml"));
         let port = fake.port.to_string();
         let mut p = Scripted::new(&[&port, "starttls", "me@proton.me", PW]);
-        let answers = run_setup(&mut p, &paths, 1).await.unwrap().unwrap();
+        let answers = run_setup(&mut p, &paths, 1, &FakeInteg::none())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(answers.port, fake.port);
         assert_eq!(paths.cert, dir.0.join("bridge.pem"));
         assert_eq!(files(&dir), ["bridge.pem", "config.toml"]);
@@ -359,7 +605,9 @@ mod tests {
         let dir = tempdir::Dir::new();
         let paths = SetupPaths::for_config(dir.0.join("config.toml"));
         let mut p = Scripted::new(&["1", "starttls"]);
-        let err = run_setup(&mut p, &paths, 1).await.unwrap_err();
+        let err = run_setup(&mut p, &paths, 1, &FakeInteg::none())
+            .await
+            .unwrap_err();
         assert!(format!("{err:#}").contains("Bridge running"), "{err:#}");
         assert!(files(&dir).is_empty(), "{:?}", files(&dir));
     }
@@ -375,7 +623,9 @@ mod tests {
         let paths = SetupPaths::for_config(dir.0.join("config.toml"));
         let port = fake.port.to_string();
         let mut p = Scripted::new(&[&port, "starttls", "me@proton.me", PW]);
-        let err = run_setup(&mut p, &paths, 1).await.unwrap_err();
+        let err = run_setup(&mut p, &paths, 1, &FakeInteg::none())
+            .await
+            .unwrap_err();
         assert!(format!("{err:#}").contains("Bridge password"), "{err:#}");
         assert!(files(&dir).is_empty(), "{:?}", files(&dir));
     }
@@ -387,7 +637,9 @@ mod tests {
         let paths = SetupPaths::for_config(dir.0.join("config.toml"));
         std::fs::write(&paths.config, "username = \"alt\"\n").unwrap();
         let mut p = Scripted::new(&["n"]);
-        let r = run_setup(&mut p, &paths, fake.port).await.unwrap();
+        let r = run_setup(&mut p, &paths, fake.port, &FakeInteg::none())
+            .await
+            .unwrap();
         assert!(r.is_none());
         assert_eq!(
             std::fs::read_to_string(&paths.config).unwrap(),
@@ -395,5 +647,198 @@ mod tests {
         );
         assert_eq!(files(&dir), ["config.toml"]);
         assert!(fake.log.lock().unwrap().is_empty());
+    }
+
+    struct FakeInteg {
+        available: bool,
+        add_error: Option<&'static str>,
+        desktop: Option<PathBuf>,
+        calls: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+
+    impl FakeInteg {
+        fn none() -> Self {
+            FakeInteg {
+                available: false,
+                add_error: None,
+                desktop: None,
+                calls: Default::default(),
+            }
+        }
+    }
+
+    impl Integrations for FakeInteg {
+        fn exe(&self) -> PathBuf {
+            PathBuf::from("/opt/bin/mail-mcp-rs")
+        }
+        fn claude_code_available(&self) -> bool {
+            self.available
+        }
+        fn claude_mcp_add(&self, args: &[String]) -> anyhow::Result<()> {
+            self.calls.lock().unwrap().push(args.to_vec());
+            match self.add_error {
+                Some(e) => anyhow::bail!("{e}"),
+                None => Ok(()),
+            }
+        }
+        fn desktop_config(&self) -> Option<PathBuf> {
+            self.desktop.clone()
+        }
+    }
+
+    #[test]
+    fn claude_args_exact() {
+        let args = claude_code_args(
+            std::path::Path::new("/opt/bin/mail-mcp-rs"),
+            std::path::Path::new("/c/config.toml"),
+            PW,
+        );
+        assert_eq!(
+            args,
+            [
+                "mcp",
+                "add",
+                "--scope",
+                "user",
+                "proton-mail",
+                "-e",
+                "MAIL_MCP_PASSWORD=geheim-123",
+                "--",
+                "/opt/bin/mail-mcp-rs",
+                "--config",
+                "/c/config.toml"
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_keeps_other_servers() {
+        let out = merge_desktop_config(
+            r#"{"mcpServers":{"x":{"command":"y"}},"theme":"dark"}"#,
+            std::path::Path::new("/opt/bin/mail-mcp-rs"),
+            std::path::Path::new("/c/config.toml"),
+            PW,
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["theme"], "dark");
+        assert_eq!(v["mcpServers"]["x"]["command"], "y");
+        let me = &v["mcpServers"]["proton-mail"];
+        assert_eq!(me["command"], "/opt/bin/mail-mcp-rs");
+        assert_eq!(
+            me["args"],
+            serde_json::json!(["--config", "/c/config.toml"])
+        );
+        assert_eq!(me["env"]["MAIL_MCP_PASSWORD"], PW);
+        // empty file counts as {}
+        let v: serde_json::Value = serde_json::from_str(
+            &merge_desktop_config(
+                "",
+                std::path::Path::new("/e"),
+                std::path::Path::new("/c"),
+                PW,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v["mcpServers"]["proton-mail"]["command"], "/e");
+    }
+
+    #[test]
+    fn merge_rejects_garbage() {
+        let e = std::path::Path::new("/e");
+        assert!(merge_desktop_config("{kaputt", e, e, PW).is_err());
+        assert!(merge_desktop_config("[1]", e, e, PW).is_err());
+        assert!(merge_desktop_config(r#"{"mcpServers":[]}"#, e, e, PW).is_err());
+    }
+
+    async fn run_happy(integ: &FakeInteg, extra: &[&str]) -> (Scripted, tempdir::Dir) {
+        let fake = fake_server(None).await;
+        let dir = tempdir::Dir::new();
+        let paths = SetupPaths::for_config(dir.0.join("config.toml"));
+        let port = fake.port.to_string();
+        let mut answers = vec![port.as_str(), "starttls", "me@proton.me", PW];
+        answers.extend_from_slice(extra);
+        let mut p = Scripted::new(&answers);
+        run_setup(&mut p, &paths, 1, integ).await.unwrap().unwrap();
+        (p, dir)
+    }
+
+    #[tokio::test]
+    async fn setup_registers_in_claude_code() {
+        let integ = FakeInteg {
+            available: true,
+            ..FakeInteg::none()
+        };
+        let (p, dir) = run_happy(&integ, &["j"]).await;
+        let calls = integ.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            [claude_code_args(
+                &integ.exe(),
+                &dir.0.join("config.toml"),
+                PW
+            )]
+        );
+        assert!(!p.text().contains(PW), "{}", p.text());
+    }
+
+    #[tokio::test]
+    async fn without_claude_code_the_command_is_shown() {
+        let (p, _dir) = run_happy(&FakeInteg::none(), &[]).await;
+        assert!(p.text().contains("claude mcp add"), "{}", p.text());
+        assert!(p.text().contains("<bridge-passwort>"), "{}", p.text());
+        assert!(!p.text().contains(PW), "{}", p.text());
+    }
+
+    #[tokio::test]
+    async fn failed_registration_prints_placeholder() {
+        let integ = FakeInteg {
+            available: true,
+            add_error: Some("already exists"),
+            ..FakeInteg::none()
+        };
+        let (p, _dir) = run_happy(&integ, &["j"]).await;
+        assert!(p.text().contains("already exists"), "{}", p.text());
+        assert!(p.text().contains("<bridge-passwort>"), "{}", p.text());
+        assert!(!p.text().contains(PW), "{}", p.text());
+    }
+
+    #[tokio::test]
+    async fn setup_registers_in_claude_desktop() {
+        let d = tempdir::Dir::new();
+        let desk = d.0.join("claude_desktop_config.json");
+        std::fs::write(&desk, r#"{"mcpServers":{"x":{"command":"y"}}}"#).unwrap();
+        let integ = FakeInteg {
+            desktop: Some(desk.clone()),
+            ..FakeInteg::none()
+        };
+        let (p, _dir) = run_happy(&integ, &["j"]).await;
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&desk).unwrap()).unwrap();
+        assert_eq!(v["mcpServers"]["x"]["command"], "y");
+        assert_eq!(
+            v["mcpServers"]["proton-mail"]["env"]["MAIL_MCP_PASSWORD"],
+            PW
+        );
+        assert!(d.0.join("claude_desktop_config.json.bak").exists());
+        assert!(p.text().contains("neu starten"), "{}", p.text());
+    }
+
+    #[tokio::test]
+    async fn broken_desktop_config_is_left_alone() {
+        let d = tempdir::Dir::new();
+        let desk = d.0.join("claude_desktop_config.json");
+        std::fs::write(&desk, "{kaputt").unwrap();
+        let integ = FakeInteg {
+            desktop: Some(desk.clone()),
+            ..FakeInteg::none()
+        };
+        let (p, dir) = run_happy(&integ, &["j"]).await;
+        assert_eq!(std::fs::read_to_string(&desk).unwrap(), "{kaputt");
+        assert!(!d.0.join("claude_desktop_config.json.bak").exists());
+        // the mail-mcp-rs config itself was still written
+        assert!(dir.0.join("config.toml").exists());
+        assert!(p.text().contains("nicht geändert"), "{}", p.text());
     }
 }

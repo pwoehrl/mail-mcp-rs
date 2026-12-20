@@ -26,6 +26,8 @@ USAGE:
     mail-mcp-rs [--config <path>]     MCP server (started by Claude)
     mail-mcp-rs monitor [--socket <path>]
                                       live view of a running server
+    mail-mcp-rs setup [--config <path>]
+                                      interactive first-time setup
     mail-mcp-rs check [--config <path>]
                                       test config, certificate and login
 
@@ -37,6 +39,7 @@ enum Command {
     /// Optional `--socket` path.
     Monitor(Option<PathBuf>),
     Check(Option<PathBuf>),
+    Setup(Option<PathBuf>),
 }
 
 fn parse_args_from(args: impl Iterator<Item = String>) -> anyhow::Result<Command> {
@@ -54,7 +57,8 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> anyhow::Result<Command
         }
         return Ok(Command::Monitor(socket));
     }
-    if args.peek().map(String::as_str) == Some("check") {
+    let sub = args.peek().cloned();
+    if matches!(sub.as_deref(), Some("check" | "setup")) {
         args.next();
         let mut config = None;
         while let Some(a) = args.next() {
@@ -65,7 +69,11 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> anyhow::Result<Command
                 other => bail!("unknown argument {other:?}\n\n{USAGE}"),
             }
         }
-        return Ok(Command::Check(config));
+        return Ok(if sub.as_deref() == Some("check") {
+            Command::Check(config)
+        } else {
+            Command::Setup(config)
+        });
     }
     let mut config = None;
     while let Some(a) = args.next() {
@@ -106,6 +114,20 @@ async fn main() -> anyhow::Result<()> {
             let env = std::env::var(config::PASSWORD_ENV).ok();
             let ok = check::run_check(path.as_deref(), env, &mut std::io::stderr()).await;
             std::process::exit(if ok { 0 } else { 1 });
+        }
+        Command::Setup(path) => {
+            use std::io::IsTerminal;
+            if !std::io::stdin().is_terminal() {
+                bail!("setup is interactive – run it in a terminal");
+            }
+            let path = match path {
+                Some(p) => p,
+                None => config::Config::default_path()
+                    .context("cannot determine config path; pass --config")?,
+            };
+            let paths = setup::SetupPaths::for_config(path);
+            setup::run_setup(&mut setup::Terminal, &paths, 1143, &setup::System).await?;
+            return Ok(());
         }
     };
 
@@ -176,5 +198,10 @@ mod tests {
             _ => panic!("expected check"),
         }
         assert!(matches!(parse(&["check"]).unwrap(), Command::Check(None)));
+        assert!(matches!(parse(&["setup"]).unwrap(), Command::Setup(None)));
+        match parse(&["setup", "-c", "/y.toml"]).unwrap() {
+            Command::Setup(Some(p)) => assert_eq!(p, PathBuf::from("/y.toml")),
+            _ => panic!("expected setup"),
+        }
     }
 }
