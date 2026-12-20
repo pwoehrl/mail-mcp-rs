@@ -8,6 +8,7 @@ mod message;
 mod monitor;
 mod query;
 mod server;
+mod setup;
 #[cfg(test)]
 mod testutil;
 mod tls;
