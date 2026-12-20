@@ -112,7 +112,12 @@ impl Config {
     }
 
     pub fn resolve_password(&self) -> anyhow::Result<String> {
-        if let Ok(p) = std::env::var(PASSWORD_ENV)
+        self.resolve_password_from(std::env::var(PASSWORD_ENV).ok())
+    }
+
+    /// Like `resolve_password`, with the environment value passed in.
+    pub fn resolve_password_from(&self, env: Option<String>) -> anyhow::Result<String> {
+        if let Some(p) = env
             && !p.is_empty()
         {
             return Ok(p);

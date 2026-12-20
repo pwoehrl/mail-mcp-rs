@@ -28,26 +28,27 @@ betrifft.
 ## Schnellstart
 
 Voraussetzungen: Proton Mail Bridge läuft und ist eingeloggt (dafür ist ein bezahlter
-Proton-Tarif nötig), außerdem Rust ≥ 1.88 und OpenSSL (für den Zertifikats-Export).
+Proton-Tarif nötig), außerdem Rust ≥ 1.88 zum Bauen.
 
 ```sh
 # 1. Bauen
 cargo build --release
 sudo cp target/release/mail-mcp-rs /usr/local/bin/      # oder ein anderer Ort im PATH
 
-# 2. Zertifikat der Bridge holen und Config anlegen
-mkdir -p ~/.config/mail-mcp-rs
-openssl s_client -starttls imap -connect 127.0.0.1:1143 </dev/null 2>/dev/null \
-  | openssl x509 > ~/.config/mail-mcp-rs/bridge.pem
-cp config.example.toml ~/.config/mail-mcp-rs/config.toml
-$EDITOR ~/.config/mail-mcp-rs/config.toml               # username + cert_path eintragen
+# 2. Einrichten: findet die Bridge, pinnt ihr Zertifikat, testet die Anmeldung,
+#    schreibt die Config und trägt den Server in Claude Code / Claude Desktop ein
+mail-mcp-rs setup
 
-# 3. In Claude Code eintragen (Bridge-Passwort aus der Bridge-App, nicht dein Proton-Passwort)
-claude mcp add --scope user proton-mail -e MAIL_MCP_PASSWORD='<bridge-passwort>' -- mail-mcp-rs
+# 3. Später prüfen, ob noch alles passt (z. B. nach einem Bridge-Update)
+MAIL_MCP_PASSWORD='<bridge-passwort>' mail-mcp-rs check
 
 # 4. Optional: in einem zweiten Terminal zusehen
 mail-mcp-rs monitor
 ```
+
+Den Benutzernamen und das **Bridge-Passwort** (nicht dein Proton-Passwort) zeigt die Bridge-App
+an. Der Weg von Hand (Zertifikat mit `openssl`, Config selbst schreiben) steht weiter in der
+Anleitung.
 
 Danach kannst du Claude zum Beispiel fragen: *„Wie viele ungelesene Mails habe ich, und von wem
 sind die meisten?“*
@@ -73,7 +74,8 @@ Abruf einer einzelnen Mail. Entscheide bewusst, welche Postfächer und Ordner du
   Ordner, Labels und das Verschieben behandelt, stehen als Checkliste in der
   [Anleitung](docs/ANLEITUNG.md#checkliste-für-den-ersten-einsatz). Nutze beim ersten Einsatz
   Probeläufe und eine Test-Mail.
-- Der Monitor läuft nur unter Linux und macOS. Der Server selbst ist für Windows nicht getestet.
+- Der Monitor läuft nur unter Linux und macOS. Server, `setup` und `check` sollten unter Windows
+  laufen, das ist aber weder gebaut noch getestet.
 
 ## Entwicklung
 
