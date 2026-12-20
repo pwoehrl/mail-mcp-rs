@@ -7,6 +7,8 @@ mod message;
 mod monitor;
 mod query;
 mod server;
+#[cfg(test)]
+mod testutil;
 mod tls;
 
 use std::path::PathBuf;
