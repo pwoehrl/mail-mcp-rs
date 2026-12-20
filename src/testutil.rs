@@ -134,7 +134,9 @@ async fn serve(
                 return Ok(()); // drop the connection
             }
         }
-        let reply = if upper.starts_with("LOGIN") {
+        let reply = if upper.starts_with("LOGIN") && opts.reject_login {
+            format!("{tag} NO [AUTHENTICATIONFAILED] invalid\r\n")
+        } else if upper.starts_with("LOGIN") {
             format!("{tag} OK logged in\r\n")
         } else if upper.starts_with("CAPABILITY") {
             format!("* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n{tag} OK done\r\n")

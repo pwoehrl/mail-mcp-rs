@@ -1,6 +1,7 @@
 //! MCP server for organizing a Proton Mail mailbox through Proton Mail Bridge.
 
 mod bridge;
+mod check;
 mod config;
 mod imap;
 mod message;
@@ -24,6 +25,8 @@ USAGE:
     mail-mcp-rs [--config <path>]     MCP server (started by Claude)
     mail-mcp-rs monitor [--socket <path>]
                                       live view of a running server
+    mail-mcp-rs check [--config <path>]
+                                      test config, certificate and login
 
 Config default: $XDG_CONFIG_HOME/mail-mcp-rs/config.toml (or ~/.config/…)
 Password: environment variable MAIL_MCP_PASSWORD (the Bridge password)";
@@ -32,6 +35,7 @@ enum Command {
     Serve(Option<PathBuf>),
     /// Optional `--socket` path.
     Monitor(Option<PathBuf>),
+    Check(Option<PathBuf>),
 }
 
 fn parse_args_from(args: impl Iterator<Item = String>) -> anyhow::Result<Command> {
@@ -48,6 +52,19 @@ fn parse_args_from(args: impl Iterator<Item = String>) -> anyhow::Result<Command
             }
         }
         return Ok(Command::Monitor(socket));
+    }
+    if args.peek().map(String::as_str) == Some("check") {
+        args.next();
+        let mut config = None;
+        while let Some(a) = args.next() {
+            match a.as_str() {
+                "-c" | "--config" => {
+                    config = Some(PathBuf::from(args.next().context("--config needs a path")?))
+                }
+                other => bail!("unknown argument {other:?}\n\n{USAGE}"),
+            }
+        }
+        return Ok(Command::Check(config));
     }
     let mut config = None;
     while let Some(a) = args.next() {
@@ -84,6 +101,11 @@ async fn main() -> anyhow::Result<()> {
         }
         #[cfg(not(unix))]
         Command::Monitor(_) => bail!("the monitor needs Unix domain sockets (Linux/macOS)"),
+        Command::Check(path) => {
+            let env = std::env::var(config::PASSWORD_ENV).ok();
+            let ok = check::run_check(path.as_deref(), env, &mut std::io::stderr()).await;
+            std::process::exit(if ok { 0 } else { 1 });
+        }
     };
 
     // stdout carries the MCP protocol; logs go to stderr.
@@ -148,5 +170,10 @@ mod tests {
             _ => panic!("expected serve"),
         }
         assert!(matches!(parse(&[]).unwrap(), Command::Serve(None)));
+        match parse(&["check", "--config", "/x.toml"]).unwrap() {
+            Command::Check(Some(p)) => assert_eq!(p, PathBuf::from("/x.toml")),
+            _ => panic!("expected check"),
+        }
+        assert!(matches!(parse(&["check"]).unwrap(), Command::Check(None)));
     }
 }
