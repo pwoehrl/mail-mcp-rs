@@ -44,7 +44,7 @@ Du musst den Server nie selbst starten. Das übernimmt Claude, sobald es die Too
 |---|---|
 | Proton Mail Bridge, eingeloggt | Zugang zum Postfach (braucht einen bezahlten Proton-Tarif) |
 | Rust ≥ 1.88 (`rustup`) | zum Bauen |
-| OpenSSL-Kommandozeile | um das Zertifikat der Bridge zu exportieren |
+| OpenSSL-Kommandozeile | nur für die Einrichtung von Hand (3.2) |
 | Claude Code oder Claude Desktop | der KI-Client |
 
 ### Bauen
@@ -64,6 +64,49 @@ mail-mcp-rs --version
 ```
 
 ## 3. Konfiguration
+
+### Schnellweg: `mail-mcp-rs setup`
+
+Halte die Bridge-App offen, dort stehen Benutzername und Bridge-Passwort (siehe 3.1). Dann:
+
+```
+$ mail-mcp-rs setup
+Bridge unter 127.0.0.1:1143 gefunden (STARTTLS).
+Zertifikat-Fingerabdruck (SHA-256): 3F:A2:…:9C
+Benutzername (aus der Bridge-App): du@proton.me
+Bridge-Passwort (nicht das Proton-Passwort):
+Anmeldung ok – 17 Ordner/Labels gefunden.
+Config geschrieben: /home/du/.config/mail-mcp-rs/config.toml
+In Claude Code eintragen (für alle Projekte)? [J/n]
+In Claude Code eingetragen.
+Fertig. Prüfen mit: mail-mcp-rs check
+```
+
+Was der Assistent tut:
+
+- **Bridge suchen** auf `127.0.0.1:1143` mit STARTTLS. Antwortet dort nichts, fragt er nach Port
+  und Verbindungsart (`starttls` oder `tls`, steht in der Bridge-App).
+- **Zertifikat übernehmen.** Er holt das Zertifikat direkt von der Bridge und pinnt es, genau wie
+  der `openssl`-Befehl in 3.2. Beides vertraut dem, was beim ersten Kontakt antwortet. Auf dem
+  eigenen Rechner ist das vertretbar. Wer sichergehen will, vergleicht den angezeigten
+  Fingerabdruck mit dem Zertifikat, das die Bridge exportiert.
+- **Anmeldung testen**, bevor er etwas speichert. Bei falschem Passwort oder ohne Bridge wird
+  nichts geschrieben.
+- **Config und Zertifikat schreiben** (`config.toml`, `bridge.pem`). Gibt es schon eine Config,
+  fragt er vorher und legt eine Sicherung `config.toml.bak` an. Das Passwort kommt nicht in die
+  Datei.
+- **In Claude eintragen**, wenn du zustimmst:
+  - Claude Code über `claude mcp add` (nur wenn der Befehl `claude` gefunden wird, sonst zeigt
+    er ihn zum Kopieren). Das Bridge-Passwort steht dabei kurz in der Prozessliste deines
+    Rechners. Wer das nicht will, lehnt ab und trägt den Server wie in Abschnitt 4 von Hand ein.
+  - Claude Desktop (macOS und Windows, nur wenn dessen Konfigurationsdatei existiert): Er
+    ergänzt den Eintrag `proton-mail`, behält alle anderen Einträge und legt vorher eine
+    Sicherung `….json.bak` an. Ist die Datei kein gültiges JSON, ändert er sie nicht.
+
+Eine andere Config-Datei wählst du mit `mail-mcp-rs setup --config <pfad>`.
+
+Die folgenden Abschnitte 3.1 bis 3.3 beschreiben den Weg **von Hand**. Mit dem Assistenten
+brauchst du davon nur 3.1.
 
 ### 3.1 Bridge-Zugangsdaten nachsehen
 
@@ -129,17 +172,29 @@ Die Datei wird unter `$XDG_CONFIG_HOME/mail-mcp-rs/config.toml` gesucht, sonst u
 `MAIL_MCP_PASSWORD`. Wie, zeigt der nächste Abschnitt. Ein Eintrag `password = "…"` in der
 Datei funktioniert zwar, erzeugt aber eine Warnung.
 
-### 3.4 Kurz testen
+### 3.4 Prüfen
 
 ```sh
-MAIL_MCP_PASSWORD='<bridge-passwort>' mail-mcp-rs
+MAIL_MCP_PASSWORD='<bridge-passwort>' mail-mcp-rs check
 ```
 
-Startet das Programm ohne Fehlermeldung und wartet, ist die Konfiguration lesbar. Es wartet
-jetzt auf MCP-Nachrichten von Claude, beende es mit `Strg+C`. Die eigentliche Verbindung zur
-Bridge baut der Server erst beim ersten Tool-Aufruf auf.
+`check` geht Schritt für Schritt durch und hört beim ersten Fehler auf:
+
+```
+✓ Konfiguration gelesen: /home/du/.config/mail-mcp-rs/config.toml
+✓ Passwort vorhanden
+✓ Zertifikatsdatei /home/du/.config/mail-mcp-rs/bridge.pem
+✓ Bridge-Zertifikat stimmt (3F:A2:…:9C)
+✓ Anmeldung ok – 17 Ordner/Labels
+```
+
+Der Exitcode ist 0, wenn alles passt, sonst 1. Hat die Bridge ein neues Zertifikat (etwa nach
+einer Neuinstallation), sagt `check` das ausdrücklich. Dann `mail-mcp-rs setup` erneut
+ausführen.
 
 ## 4. In Claude einbinden
+
+Hat `mail-mcp-rs setup` den Server schon eingetragen, kannst du diesen Abschnitt überspringen.
 
 ### Claude Code
 
@@ -158,7 +213,8 @@ claude mcp add --scope user proton-mail -e MAIL_MCP_PASSWORD='<bridge-passwort>'
 Konfiguration bearbeiten*). Sie liegt üblicherweise hier:
 
 - macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
-- Windows: `%APPDATA%\Claude\claude_desktop_config.json`
+- Windows: `%APPDATA%\Claude\claude_desktop_config.json` (der Server sollte unter Windows laufen,
+  ist dort aber weder gebaut noch getestet; der Monitor geht unter Windows nicht)
 
 Füge den Server hinzu:
 
@@ -350,7 +406,7 @@ Fehlermeldungen erscheinen bei Claude als Ergebnis des Tool-Aufrufs und im Monit
 |---|---|
 | `cannot connect to 127.0.0.1:1143 – is Proton Mail Bridge running?` | Bridge läuft nicht oder nutzt einen anderen Port. Bridge starten, `port` prüfen. |
 | `IMAP login failed – use the Bridge password, not your Proton password` | Falsches Passwort oder falscher Benutzername. Bridge-Passwort aus der Bridge-App verwenden. |
-| `server certificate does not match the pinned Bridge certificate` | Die Bridge hat ein neues Zertifikat. Schritt 3.2 wiederholen. |
+| `server certificate does not match the pinned Bridge certificate` / `check`: „neues Zertifikat“ | Die Bridge hat ein neues Zertifikat. `mail-mcp-rs setup` erneut ausführen (oder Schritt 3.2 von Hand). |
 | `set cert_path … or accept_invalid_certs = true` | In der Config fehlt die Angabe, wem vertraut werden soll. |
 | `no password: set MAIL_MCP_PASSWORD …` | Umgebungsvariable fehlt in der Claude-Konfiguration (`-e …` bzw. `"env"`). |
 | `cannot read config file …` | Pfad falsch. Bei Claude Desktop absoluten Pfad mit `--config` angeben. |
