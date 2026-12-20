@@ -186,8 +186,10 @@ pub struct SetupPaths {
 }
 
 impl SetupPaths {
-    /// The certificate lives next to the config as `bridge.pem`.
+    /// The certificate lives next to the config as `bridge.pem`. Paths are
+    /// made absolute: Claude starts the server from another directory.
     pub fn for_config(config: PathBuf) -> Self {
+        let config = std::path::absolute(&config).unwrap_or(config);
         let cert = config
             .parent()
             .map(|d| d.join("bridge.pem"))
@@ -219,9 +221,11 @@ impl std::fmt::Debug for Answers {
 const HOST: &str = "127.0.0.1";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The config file for `a`; the password is never written.
-pub fn render_config(a: &Answers, cert: &Path) -> String {
-    let mut t = toml::Table::new();
+/// The config file for `a`; the password is never written. Settings of an
+/// `existing` config that setup does not ask about are kept (its comments
+/// are not).
+pub fn render_config(a: &Answers, cert: &Path, existing: Option<&str>) -> String {
+    let mut t: toml::Table = existing.and_then(|e| e.parse().ok()).unwrap_or_default();
     t.insert("username".into(), a.username.clone().into());
     t.insert("host".into(), a.host.clone().into());
     t.insert("port".into(), i64::from(a.port).into());
@@ -250,9 +254,19 @@ pub fn write_with_backup(path: &Path, content: &str) -> anyhow::Result<Option<Pa
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
     let backup = if path.exists() {
-        let mut name = path.as_os_str().to_owned();
-        name.push(".bak");
-        let bak = PathBuf::from(name);
+        // Never overwrite an earlier backup: .bak, .bak.2, .bak.3, …
+        let bak = (1..)
+            .map(|n| {
+                let mut name = path.as_os_str().to_owned();
+                name.push(if n == 1 {
+                    ".bak".to_string()
+                } else {
+                    format!(".bak.{n}")
+                });
+                PathBuf::from(name)
+            })
+            .find(|b| !b.exists())
+            .expect("an unused backup name exists");
         std::fs::copy(path, &bak).with_context(|| format!("cannot back up {}", path.display()))?;
         Some(bak)
     } else {
@@ -358,7 +372,7 @@ pub async fn run_setup(
     std::fs::write(&tmp, tls::to_pem(&cert))
         .with_context(|| format!("cannot write {}", tmp.display()))?;
     let login = async {
-        let cfg = Config::from_toml_str(&render_config(&answers, &tmp))?;
+        let cfg = Config::from_toml_str(&render_config(&answers, &tmp, None))?;
         Mail::new(cfg, answers.password.clone(), Hub::new())
             .list_mailboxes()
             .await
@@ -381,8 +395,13 @@ pub async fn run_setup(
     if let Some(bak) = write_with_backup(&paths.cert, &pem)? {
         p.say(&format!("Altes Zertifikat gesichert: {}", bak.display()));
     }
-    if let Some(bak) = write_with_backup(&paths.config, &render_config(&answers, &paths.cert))? {
-        p.say(&format!("Alte Config gesichert: {}", bak.display()));
+    let existing = std::fs::read_to_string(&paths.config).ok();
+    let config_text = render_config(&answers, &paths.cert, existing.as_deref());
+    if let Some(bak) = write_with_backup(&paths.config, &config_text)? {
+        p.say(&format!(
+            "Alte Config gesichert: {} (übrige Einstellungen übernommen, Kommentare nur noch dort)",
+            bak.display()
+        ));
     }
     p.say(&format!("Config geschrieben: {}", paths.config.display()));
     register(p, integ, &paths.config, &answers.password)?;
@@ -548,7 +567,7 @@ mod tests {
             username: "du@proton.me".into(),
             password: PW.into(),
         };
-        let text = render_config(&a, std::path::Path::new("/x/bridge.pem"));
+        let text = render_config(&a, std::path::Path::new("/x/bridge.pem"), None);
         assert!(!text.contains(PW), "{text}");
         let cfg = Config::from_toml_str(&text).unwrap();
         assert_eq!(cfg.username, "du@proton.me");
@@ -840,5 +859,51 @@ mod tests {
         // the mail-mcp-rs config itself was still written
         assert!(dir.0.join("config.toml").exists());
         assert!(p.text().contains("nicht geändert"), "{}", p.text());
+    }
+
+    #[test]
+    fn backups_are_not_overwritten() {
+        let dir = tempdir::Dir::new();
+        let p = dir.0.join("f.toml");
+        write_with_backup(&p, "eins").unwrap();
+        let b1 = write_with_backup(&p, "zwei").unwrap().unwrap();
+        let b2 = write_with_backup(&p, "drei").unwrap().unwrap();
+        assert_ne!(b1, b2);
+        assert_eq!(std::fs::read_to_string(&b1).unwrap(), "eins");
+        assert_eq!(std::fs::read_to_string(&b2).unwrap(), "zwei");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "drei");
+    }
+
+    #[test]
+    fn relative_config_path_is_made_absolute() {
+        let paths = SetupPaths::for_config(PathBuf::from("my.toml"));
+        assert!(paths.config.is_absolute(), "{:?}", paths.config);
+        assert!(paths.cert.is_absolute(), "{:?}", paths.cert);
+        assert_eq!(paths.cert.parent(), paths.config.parent());
+    }
+
+    #[tokio::test]
+    async fn rerun_keeps_other_settings() {
+        let fake = fake_server(None).await;
+        let dir = tempdir::Dir::new();
+        let paths = SetupPaths::for_config(dir.0.join("config.toml"));
+        std::fs::write(
+            &paths.config,
+            "username = \"alt@proton.me\"\nport = 1\ntimeout_secs = 7\nmonitor = false\nmax_results = 10\n",
+        )
+        .unwrap();
+        let port = fake.port.to_string();
+        let mut p = Scripted::new(&["j", &port, "starttls", "neu@proton.me", PW]);
+        run_setup(&mut p, &paths, 1, &FakeInteg::none())
+            .await
+            .unwrap()
+            .unwrap();
+        let cfg = Config::load(Some(&paths.config)).unwrap();
+        assert_eq!(cfg.username, "neu@proton.me");
+        assert_eq!(cfg.port, fake.port);
+        assert_eq!(cfg.timeout_secs, 7);
+        assert!(!cfg.monitor);
+        assert_eq!(cfg.max_results, 10);
+        assert_eq!(cfg.cert_path.as_deref(), Some(paths.cert.as_path()));
     }
 }
