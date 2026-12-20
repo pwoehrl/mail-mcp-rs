@@ -1167,6 +1167,7 @@ dependencies = [
  "mail-parser",
  "ratatui",
  "rcgen",
+ "ring",
  "rmcp",
  "rustls-pemfile",
  "schemars",

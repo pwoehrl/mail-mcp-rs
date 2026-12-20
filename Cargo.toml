@@ -24,6 +24,7 @@ utf7-imap = "0.3"
 ratatui = "0.30"
 crossterm = "0.29"
 libc = "0.2"
+ring = "0.17"
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
